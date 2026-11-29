@@ -217,14 +217,72 @@ trait CoroutineTransactions
             throw $e;
         }
 
-        // The pool is alive and has dropped the dead link: BEGIN again makes it open another, on the
-        // handle already pinned. Reconnecting would replace the pool for every coroutine of the worker.
-        if (! $this->poolFoundNoLink($e)) {
-            $this->reconnect();
-            $this->pinTransactionHandle();
+        if ($this->isPooled() || $this->poolFoundNoLink($e)) {
+            $this->retryOnPool($e, fn () => $this->executeBeginTransactionStatement(), fn (Throwable $e) => $e);
+
+            return;
         }
 
+        $this->reconnect();
+        $this->pinTransactionHandle();
+
         $this->executeBeginTransactionStatement();
+    }
+
+    /**
+     * Whether this connection's handles come from the PDO pool: the pool's attributes are among its options.
+     * A read, write or direct entry that names options of its own carries the pool's too.
+     */
+    private function isPooled(): bool
+    {
+        if (! defined('PDO::ATTR_POOL_ENABLED')) {
+            return false;
+        }
+
+        return ! empty($this->getConfig('options')[constant('PDO::ATTR_POOL_ENABLED')] ?? false);
+    }
+
+    /**
+     * Run $attempt again on the same pool until it stops losing its link, instead of reconnecting.
+     *
+     * A lost link is one the pool has already dropped: the coroutine's next statement takes another idle link,
+     * or opens a new one. Reconnecting would replace the pool for every coroutine of the worker, and each
+     * coroutine that lost a link at the same moment would build a pool of its own. Several idle links can be
+     * dead at once, after a server's wait_timeout or a proxy's restart, so the attempts go up to the pool's
+     * size: no more links than that can be dead.
+     *
+     * @template TResult
+     *
+     * @param  Throwable  $e  The failure that started the retries.
+     * @param  Closure(): TResult  $attempt
+     * @param  Closure(Throwable): ?Throwable  $failureOf  The driver's error inside what $attempt throws.
+     * @return TResult
+     *
+     * @throws Throwable The last failure, once it is not a lost link or the attempts ran out.
+     */
+    private function retryOnPool(Throwable $e, Closure $attempt, Closure $failureOf): mixed
+    {
+        $attempts = $this->poolSize();
+
+        while (true) {
+            try {
+                return $attempt();
+            } catch (Throwable $retry) {
+                $failure = $failureOf($retry);
+
+                if (--$attempts <= 0 || $failure === null || ! $this->causedByLostConnection($failure)) {
+                    throw $retry;
+                }
+            }
+        }
+    }
+
+    /** The most links the pool holds, which bounds how many of them can be dead at once. */
+    private function poolSize(): int
+    {
+        $max = defined('PDO::ATTR_POOL_MAX') ? $this->getConfig('options')[constant('PDO::ATTR_POOL_MAX')] ?? 0 : 0;
+
+        return max(1, (int) $max);
     }
 
     /**
@@ -569,9 +627,15 @@ trait CoroutineTransactions
             throw $e;
         }
 
-        // The statement never reached the server, and the pool opens a new link when asked again.
-        if ($e->getPrevious() !== null && $this->poolFoundNoLink($e->getPrevious())) {
-            return $this->runQueryCallback($query, $bindings, $callback);
+        $failure = $e->getPrevious();
+
+        if ($failure !== null && $this->causedByLostConnection($failure)
+            && ($this->isPooled() || $this->poolFoundNoLink($failure))) {
+            return $this->retryOnPool(
+                $e,
+                fn () => $this->runQueryCallback($query, $bindings, $callback),
+                fn (Throwable $e) => $e instanceof \Illuminate\Database\QueryException ? $e->getPrevious() : null,
+            );
         }
 
         return parent::handleQueryException($e, $query, $bindings, $callback);

@@ -1,15 +1,12 @@
 <?php
 
 /**
- * Local cache end-to-end runner: `artisan async:serve` with two workers whose `local` cache
- * stores invalidate each other over Redis.
+ * Local cache end-to-end runner: `artisan async:serve` with two workers and one `local` cache.
  *
- * Checks that each worker keeps its own value, that a forget() on one empties the other and that
- * one from a CLI process empties both, and that the subscriber's coroutine holds up neither a
- * reload nor a stop: a coroutine left waiting on Redis would keep its thread for a minute.
+ * Checks that what one worker writes, counts and forgets the other one sees, that the cache
+ * outlives a reload, whose new workers share it as well, and that the server stops.
  *
- * Needs Redis on 127.0.0.1:6379. Exits 0 if all checks pass, 1 otherwise. Run directly, or via
- * LocalCacheE2ETest.
+ * Exits 0 if all checks pass, 1 otherwise. Run directly, or via LocalCacheE2ETest.
  */
 
 $root   = dirname(__DIR__, 2);
@@ -28,29 +25,10 @@ register_shutdown_function(static function () use ($link): void {
     }
 });
 
-$environment = [
-    'LOCAL_CACHE_PUBSUB' => '1',
-    'LOCAL_CACHE_CHANNEL' => 'spawn:test:'.bin2hex(random_bytes(6)),
-    'REDIS_HOST' => '127.0.0.1',
-] + getenv();
-
-// How many subscribers Redis itself counts on the store's channel.
-$subscribers = static function () use ($environment): int {
-    $redis = new Redis();
-    $redis->connect('127.0.0.1', 6379);
-
-    // `database.redis.options.prefix` of the bench application goes in front of the channel.
-    $channels = $redis->pubsub('channels', '*' . $environment['LOCAL_CACHE_CHANNEL']);
-
-    return $channels === [] ? 0 : (int) array_sum($redis->pubsub('numsub', $channels));
-};
-
 $process = proc_open(
     [PHP_BINARY, "{$bench}/artisan", 'async:serve', '--host=127.0.0.1', "--port={$port}", '--workers=2'],
     [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-    $pipes,
-    null,
-    $environment
+    $pipes
 );
 stream_set_blocking($pipes[1], false);
 stream_set_blocking($pipes[2], false);
@@ -70,79 +48,62 @@ $get = static function (string $path) use ($port): ?array {
 };
 
 /**
- * What each worker answers, once `$enough` accepts it or time is up. The value a worker without
- * one fills in is `$fill`.
+ * Ask until two workers have answered.
  *
- * @return array<string, string>
+ * @param  list<string>  $except  workers not to count
+ * @return array<string, mixed>  the last answer of each
  */
-$values = static function (string $fill, callable $enough, float $seconds = 8.0) use ($get): array {
+$fromBoth = static function (string $path, array $except = []) use ($get): array {
     $seen = [];
-    $deadline = microtime(true) + $seconds;
+    $deadline = microtime(true) + 10;
 
     do {
-        $answer = $get("/local-cache/remember?fill={$fill}");
-        if ($answer !== null) {
+        $answer = $get($path);
+        if ($answer !== null && !in_array($answer['worker'], $except, true)) {
             $seen[$answer['worker']] = $answer['value'];
         }
-        usleep(20_000);
-    } while (!$enough($seen) && microtime(true) < $deadline);
+    } while (count($seen) < 2 && microtime(true) < $deadline);
 
     return $seen;
 };
-
-$bothAre = static fn (string $value): Closure => static fn (array $seen): bool
-    => count($seen) >= 2 && array_unique(array_values($seen)) === [$value];
+$both = static fn (array $seen, mixed $value): bool => count($seen) === 2 && array_unique($seen, SORT_REGULAR) === [array_key_first($seen) => $value];
 
 $up = false;
 for ($i = 0; $i < 100 && !$up; $i++) {
-    $up = $get('/local-cache/remember?fill=boot') !== null;
-    usleep(100_000);
+    $up = $get('/local-cache/get') !== null;
+    usleep(50_000);
 }
 $check('the server answers', $up);
 
-// Every worker flushes when its subscription starts; let that happen before anything is asserted.
-$values('boot', $bothAre('boot'));
-usleep(1_000_000);
+$get('/local-cache/put?value=one');
+$seen = $fromBoth('/local-cache/get');
+$check('both workers read what one wrote', $both($seen, 'one'), $seen);
+$workers = array_keys($seen);
 
-$seen = $values('one', static fn (array $seen): bool => count($seen) >= 2);
-$check('both workers serve', count($seen) === 2, $seen);
-
-$again = $values('two', static fn (array $seen): bool => count($seen) >= 2);
-$check('each worker keeps its value', $again === array_replace($again, $seen), [$seen, $again]);
+// Twice, so that both have the value as built when it changes.
+$fromBoth('/local-cache/get');
+$get('/local-cache/put?value=two');
+$seen = $fromBoth('/local-cache/get');
+$check('both workers read what replaced it', $both($seen, 'two'), $seen);
 
 $get('/local-cache/forget');
-$seen = $values('three', $bothAre('three'));
-$check('a forget() on one worker empties the other', $bothAre('three')($seen), $seen);
+$seen = $fromBoth('/local-cache/get');
+$check('a forget() on one worker is one on both', $both($seen, null), $seen);
 
-$cli = proc_open(
-    [PHP_BINARY, "{$bench}/artisan", 'cache:clear', 'local'],
-    [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $cliPipes, null, $environment
-);
-$startedAt = microtime(true);
-$cliOutput = stream_get_contents($cliPipes[1]) . stream_get_contents($cliPipes[2]);
-$cliCode = proc_close($cli);
-$check('cache:clear exits 0 without waiting', $cliCode === 0 && microtime(true) - $startedAt < 10, $cliOutput);
+$counts = [];
+for ($i = 0; $i < 20; $i++) {
+    $counts[] = $get('/local-cache/count')['value'] ?? null;
+}
+$check('the workers count together', $counts === range(1, 20), $counts);
 
-$seen = $values('four', $bothAre('four'));
-$check('cache:clear in another process empties both workers', $bothAre('four')($seen), $seen);
-
-$before = array_keys($seen);
+$get('/local-cache/put?value=kept');
 proc_terminate($process, SIGHUP);
+$seen = $fromBoth('/local-cache/get', except: $workers);
+$check('the cache outlives a reload', $both($seen, 'kept'), $seen);
 
-// The new workers know nothing of the old one's value and fill in their own.
-$renewed = [];
-$deadline = microtime(true) + 15;
-do {
-    $answer = $get('/local-cache/remember?fill=five');
-    if ($answer !== null && !in_array($answer['worker'], $before, true)) {
-        $renewed[$answer['worker']] = $answer['value'];
-    }
-    usleep(20_000);
-} while (count($renewed) < 2 && microtime(true) < $deadline);
-$check('SIGHUP replaces both workers', count($renewed) === 2, $renewed);
-
-$count = $subscribers();
-$check('the replaced workers no longer listen', $count === 2, $count);
+$get('/local-cache/put?value=three');
+$seen = $fromBoth('/local-cache/get', except: $workers);
+$check('the new workers share it', $both($seen, 'three'), $seen);
 
 proc_terminate($process, SIGTERM);
 
@@ -160,9 +121,7 @@ if ($status['running']) {
 }
 
 $check('SIGTERM stops the server with exit code 0', !$status['running'] && $status['exitcode'] === 0, [$status['exitcode'], $output]);
-$count = $subscribers();
-$check('nobody listens after the stop', $count === 0, $count);
-$check('nothing went wrong on the way', !preg_match('/interrupted|ERROR|Fatal|Warning/', $output), $output);
+$check('nothing went wrong on the way', !preg_match('/\[async\] cache|ERROR|Fatal|Warning/', $output), $output);
 
 echo "\nE2E: {$pass} passed, {$fail} failed\n";
 exit($fail === 0 ? 0 : 1);

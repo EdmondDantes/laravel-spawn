@@ -345,12 +345,16 @@ $router->get('/framing/pop-all-late', fn () => response()->stream(function () {
 // This file is loaded once per worker, so the id names the worker that answered.
 $workerId = bin2hex(random_bytes(4));
 
-$router->get('/local-cache/remember', fn (Illuminate\Http\Request $request) => response()->json([
-    'worker' => $workerId,
-    'value' => cache()->store('local')->rememberForever('probe', fn () => $request->query('fill')),
-]));
+$router->get('/local-cache/{step}', function (Illuminate\Http\Request $request, string $step) use ($workerId) {
+    $cache = cache()->store('local');
 
-$router->get('/local-cache/forget', fn () => response()->json([
-    'worker' => $workerId,
-    'forgotten' => cache()->store('local')->forget('probe'),
-]));
+    return response()->json([
+        'worker' => $workerId,
+        'value' => match ($step) {
+            'get' => $cache->get('probe')?->is,
+            'put' => $cache->put('probe', (object) ['is' => $request->query('value')], 60),
+            'forget' => $cache->forget('probe'),
+            'count' => $cache->increment('count'),
+        },
+    ]);
+});

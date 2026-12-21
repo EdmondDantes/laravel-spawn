@@ -257,16 +257,23 @@ class AsyncServiceProvider extends ServiceProvider
     }
 
     /**
-     * Add the `local` cache driver, shared by the worker's requests, and give the `array` one
+     * Add the `local` cache driver, shared by all workers' requests, and give the `array` one
      * per-request storage: CacheManager is a singleton, and its array store keeps values in one
      * process-wide array otherwise.
      */
     private function registerCacheAdapter(): void
     {
+        $this->app->singleton(\Spawn\Laravel\Cache\LocalTables::class);
+
         $this->extendCache('local', function ($app, array $config) {
-            // cache.serializable_classes guards against payloads others wrote. These never leave the
-            // process, and the store takes no object that another one refused to build.
-            return $this->repository(\Spawn\Laravel\Cache\LocalStoreFactory::make($app, $config), $config);
+            // max_items = 0 switches the cache off, and cache.serializable_classes guards against
+            // payloads others wrote: these never leave the process, and the store takes no object
+            // that another one refused to build.
+            return $this->repository(new \Spawn\Laravel\Cache\LocalStore(
+                $app->make(\Spawn\Laravel\Cache\LocalTables::class)->of($config['store'], $config),
+                (int) ($config['max_items'] ?? 1) < 1,
+                (int) ($config['worker_items'] ?? 200),
+            ), $config);
         });
 
         if (! $this->app instanceof \Spawn\Laravel\Foundation\AsyncApplication) {

@@ -552,44 +552,41 @@ REDIS_HOST=127.0.0.1
 
 ---
 
-## Cache shared by a worker
+## Cache shared by all workers
 
-The `local` driver keeps values in the worker's memory, shared by every request the worker serves — the place of Octane's Swoole table. The `array` driver is the opposite: its values belong to one request. A store is a few lines in `config/cache.php`:
+The `local` driver keeps values in the memory of the server's process, shared by every worker thread and every request — the place of Octane's Swoole table. The `array` driver is the opposite: its values belong to one request. It needs a TrueAsync with `Async\SharedTable`; on an older one using the store throws an exception that says so. A store is a few lines in `config/cache.php`:
 
 ```php
 'stores' => [
     'local' => [
         'driver'    => 'local',
-        'max_items' => 1000, // the least recently used item goes when the store is full
-
-        // Optional: forget() and flush() reach every other worker and container, from CLI processes too.
-        'pubsub'     => env('LOCAL_CACHE_PUBSUB', false),
-        'connection' => 'default', // of database.redis, phpredis and not a cluster
+        'max_items' => 1000,
     ],
 ],
 ```
 
-To move from Octane, give the `octane` store `'driver' => 'local'` and `max_items` in place of `octane.cache.rows`. Code that uses `remember()` and `get()` stays as it is, and the `try`/`catch` around a full table can go. One thing differs: Octane's table is one memory for all workers of a server, and this store is one per worker. So a value that other workers must stop using takes a `forget()` with `pubsub` on, rather than a `put()`, and a counter or an `add()` for the whole server belongs in Redis. `Octane::table()` and `Cache::interval()` have no counterpart.
+To move from Octane, give the `octane` store `'driver' => 'local'` and `max_items` in place of `octane.cache.rows`; code that calls `Cache::store('octane')` stays as it is. A full table gives up an item used long ago instead of throwing, so the `try`/`catch` around it can go. `Octane::table()` and `Cache::interval()` have no counterpart.
 
 | Key | Default | |
 |---|---|---|
-| `max_items` | `1000` | Counts items, not bytes, so size it by the memory of a worker: an Eloquent model takes about 13 KB, a collection of 50 about 600 KB, in each worker. `0` switches the cache off. |
-| `serialize` | `true` | A request gets copies of the objects in a value, so it cannot change what another reads. Strings, numbers and arrays of them are kept as they are and cost nothing to copy; see below for objects. With `false` every request gets the same object: safe only for objects nobody changes. |
-| `pubsub` | `false` | Send and receive invalidations over Redis. Without it the store never touches Redis. |
-| `connection` | `'default'` | Its host, TLS, credentials and prefix are used as they are; `timeout` and `read_timeout` are 3 seconds where it sets none. An ACL has to grant `+select`, `+subscribe`, `+publish` and both `<prefix><channel>` and `<prefix><channel>:*`. |
-| `channel` | `'spawn:cache:<store name>'` | Stores with the same channel invalidate each other. |
+| `max_items` | `1000` | How many items the store holds. `0` switches the cache off. |
+| `max_bytes` | `65536` | The longest value, serialized. A longer one is not stored: `put()` returns `false`, the item it was to replace goes, and the first such value is named in the error log. |
+| `worker_items` | `200` | How many of the items each worker also keeps as built, see below. |
+| `max_locks` | `1000` | How many locks may be held at once. One more is refused and named in the error log. |
 
-Octane serializes every value, a number too, and unserializes it on each read. This store does that once, when the value is written, and clones it for each reader. A read of a collection of 50 Eloquent models takes 28 µs instead of 220 with 20 of them in the store, and 97 instead of 239 with 1000 (PHP 8.6 with JIT, in a coroutine, garbage collection included, 2026-12-21). It costs memory, six times that of the serialized string for the 50 models, and a slower write.
+The table reserves about twice `max_items` × `max_bytes` of address space and takes real memory only as values are written: with the defaults 128 MB are reserved, and 1000 values of 10 KB take 14. The sizes are those of the server's start; changing them, or adding a store, takes a restart, not a reload.
 
-A value goes through `unserialize()` on each read, as in Octane, when clones would not be the same: a class with a `__clone()`, `__wakeup()` or `__unserialize()` of its own (an event with `SerializesModels`, for one), PHP references, a `readonly` or hooked property that holds an object, and PHP's own classes other than `stdClass` and the date ones. With `Model::automaticallyEagerLoadRelationships()` on, that is every Eloquent model. An Eloquent trait whose `initialize…()` reads the current request does so once, for the write.
+Octane unserializes a value on each read. Here a worker keeps what it has read as built and asks the table only whether the value is still the same one. Arrays are then handed out as they are, and the objects in a value are cloned, so no request can change what another one reads. Reading a random one of 50 collections of 50 Eloquent models takes 36 µs instead of 245, a single model 0.9 instead of 7.6, an array of 200 numbers 0.3 instead of 5; a number or a short string is 0.1 µs slower (PHP 8.6 with JIT, 2026-12-21). This costs memory in each worker: such a collection takes about 600 KB as built, 100 KB in the table. Lower `worker_items` if the values are large.
+
+A value goes through `unserialize()` on each read after all when clones would not be the same: a class with a `__clone()`, `__wakeup()` or `__unserialize()` of its own (an event with `SerializesModels`, for one), PHP references, a `readonly` or hooked property that holds an object, and PHP's own classes other than `stdClass` and the date ones. With `Model::automaticallyEagerLoadRelationships()` on, that is every Eloquent model. An Eloquent trait whose `initialize…()` reads the current request does so once for all readers.
 
 What to expect of it:
 
-- **A write stays in its worker.** Every worker fills its own copy, so after changing the source call `forget()`, not `put()`. For the same reason counters, `add()` and locks hold within one worker: rate limiting and locks for the whole application belong in Redis.
-- **A value read before an invalidation is not stored after it.** `remember()` that missed, read the database and was overtaken by a `forget()` returns its value and leaves the store empty; a `put()` in that position returns `false`. A refresh that follows a hit, as in `flexible()`, is not covered.
-- **Redis may go away.** The store works on; `forget()` does not throw. Other workers keep what they have until Redis is back, and then empty their store, because Pub/Sub does not keep messages. How stale a value may get meanwhile is up to its TTL. The same flush happens when a worker first starts to listen, a moment after its first write.
-- **Artisan and queue workers** send invalidations and do not receive them. With `pubsub` on, a queue worker therefore starts each job with an empty store.
-- Tags are not supported, as with Octane's store.
+- **One process.** All workers of `async:serve` see the same items at once, and `increment()`, `add()` and locks hold among them. Other containers, Artisan commands and queue workers have a cache of their own each: `artisan cache:clear local` does not empty the server's. Under FrankenPHP each worker has its own.
+- **It outlives a reload.** After a SIGHUP the new workers read what the old ones wrote, objects of classes a deploy has changed included. A restart empties it.
+- **A value read before a `forget()` is not stored after it.** `remember()` that missed, read the database and was overtaken by a `forget()` in any worker returns its value and leaves the store empty; a `put()` in that position returns `false`. A refresh that follows a hit, as in `flexible()`, is not covered.
+- **Any item may go when the store is full**, a counter too: of a few picked ones, the one used longest ago. Locks have a table of their own and are never given up.
+- Tags are not supported, as with Octane's store. Expiry follows the system's clock, so `$this->travel()` does not reach it.
 
 ---
 

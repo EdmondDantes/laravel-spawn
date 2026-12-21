@@ -8,6 +8,7 @@ use Illuminate\Support\Carbon;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Spawn\Laravel\Cache\LocalStore;
+use Spawn\Laravel\Cache\LocalTables;
 use Spawn\Laravel\Cache\ObjectTemplate;
 
 enum TemplateStatus: string
@@ -141,6 +142,15 @@ class TemplateModel extends Model
 
 class ObjectTemplateTest extends TestCase
 {
+    private function store(): LocalStore
+    {
+        if (! class_exists(\Async\SharedTable::class)) {
+            $this->markTestSkipped('This build of TrueAsync has no Async\\SharedTable.');
+        }
+
+        return new LocalStore(LocalTables::make(10));
+    }
+
     /** The template of the value as the store makes it. */
     private function template(mixed $value): ?ObjectTemplate
     {
@@ -331,7 +341,7 @@ class ObjectTemplateTest extends TestCase
         $value = $make();
         $this->assertNull($this->template([$value]));
 
-        $store = new LocalStore();
+        $store = $this->store();
         $store->put('k', [$value], 60);
 
         $this->assertSame(serialize([$value]), serialize($store->get('k')));
@@ -340,7 +350,7 @@ class ObjectTemplateTest extends TestCase
 
     public function test_an_object_that_does_something_on_waking_does_it_for_each_reader(): void
     {
-        $store = new LocalStore();
+        $store = $this->store();
         TemplateWoken::$times = 0;
         $store->put('k', new TemplateWoken(), 60);
 
@@ -365,10 +375,13 @@ class ObjectTemplateTest extends TestCase
     /** The store must hold templates for what they are made for, or all of this is for nothing. */
     public function test_the_store_keeps_templates(): void
     {
-        $store = new LocalStore();
+        $store = $this->store();
         $store->put('k', new Collection([(new TemplateModel())->setRawAttributes(['id' => 1])]), 60);
 
-        $item = (fn () => $this->items->peek('k'))->call($store);
-        $this->assertInstanceOf(ObjectTemplate::class, $item['value']);
+        $store->get('k');
+        $store->get('k');
+
+        $kept = (fn () => $this->read->peek('=k'))->call($store);
+        $this->assertInstanceOf(ObjectTemplate::class, $kept['value']);
     }
 }

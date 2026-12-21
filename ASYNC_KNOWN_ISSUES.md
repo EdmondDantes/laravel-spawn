@@ -328,14 +328,11 @@ visibly; where none is named, nothing will notice the change but a reader.
    `whenRequestLifecycleIsLongerThan()` handlers go missing. The rest of the kernel is worker-wide
    configuration: `pushMiddleware()`, `appendMiddlewareToGroup()` and the like called during a
    request change it for every later request of the worker.
-19. **The `local` cache keeps workers together by messages that can be lost.** Redis Pub/Sub
-   stores nothing for a subscriber that is away, so while a worker has no subscription it serves
-   values another one has already forgotten, for as long as Redis is out of reach or the item's TTL
-   lasts; the flush comes when the subscription is back. A link that died without a reset is noticed
-   after at most a minute. The guard against storing a value read before an invalidation starts from
-   a `get()` that missed: a value recomputed after a hit, as `Cache::flexible()` does in the
-   background, is stored even when a `forget()` overtook it. It also remembers the latest 1000 misses of a
-   coroutine and no more. None of these is pinned by a test.
+19. **What the `local` cache does not guard.** A value read before a `forget()` is refused by
+   `put()` when the coroutine missed the key first. A value recomputed after a hit, as
+   `Cache::flexible()` does in the background, is stored even when a `forget()` overtook it. So is
+   one that took more than five minutes to make, and one of a coroutine that has missed over 1000
+   other keys since. None of these is pinned by a test.
 
 ---
 

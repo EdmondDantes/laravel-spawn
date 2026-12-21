@@ -291,9 +291,13 @@ class TrueAsyncServer implements ServerInterface
         $autoloadPath  = $this->autoloadPath;
         $bootstrapPath = $this->bootstrapPath;
 
-        $config->setBootloader(static function () use ($autoloadPath, $bootstrapPath) {
+        // The caches that all workers share have to exist before the first of them.
+        $cacheTables = app(\Spawn\Laravel\Cache\LocalTables::class)->all(app('config'));
+
+        $config->setBootloader(static function () use ($autoloadPath, $bootstrapPath, $cacheTables) {
             $_ENV['APP_RUNNING_IN_CONSOLE'] = false;
             require $autoloadPath;
+            \Spawn\Laravel\Cache\LocalTables::adopt($cacheTables);
             $app = require $bootstrapPath;
             $app->make(\Illuminate\Contracts\Http\Kernel::class)->bootstrap();
 

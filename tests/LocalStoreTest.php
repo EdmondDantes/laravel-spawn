@@ -7,21 +7,61 @@ use Illuminate\Cache\Repository as CacheRepository;
 use Illuminate\Config\Repository;
 use Illuminate\Events\EventServiceProvider;
 use Illuminate\Filesystem\Filesystem;
-use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Facade;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Spawn\Laravel\AsyncServiceProvider;
+use Spawn\Laravel\Cache\BoundedMap;
 use Spawn\Laravel\Cache\LocalStore;
+use Spawn\Laravel\Cache\LocalTables;
 use Spawn\Laravel\Foundation\AsyncApplication;
 use Spawn\Laravel\Foundation\WorkerBootstrap;
 
+use function Async\await_all_or_fail;
 use function Async\delay;
+use function Async\spawn_thread;
+
+/** Outside the class: a closure made in one needs it loaded, and loading is what this one does. */
+function local_store_thread_bootloader(): \Closure
+{
+    $autoload = dirname(__DIR__).'/vendor/autoload.php';
+
+    return static function () use ($autoload): void {
+        require_once $autoload;
+    };
+}
 
 class LocalStoreTest extends AsyncTestCase
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        if (! class_exists(\Async\SharedTable::class)) {
+            $this->markTestSkipped('This build of TrueAsync has no Async\\SharedTable.');
+        }
+    }
+
+    private static function store(int $maxItems = 100, int $maxBytes = 65536, int $maxLocks = 100, int $workerItems = 200): LocalStore
+    {
+        return new LocalStore(LocalTables::make($maxItems, $maxBytes, $maxLocks), workerItems: $workerItems);
+    }
+
+    /**
+     * Run a closure in threads of their own, as workers of a server that were given the same tables.
+     *
+     * @param  \Closure(LocalStore, int): mixed  $work
+     * @return list<mixed>
+     */
+    private function inWorkers(int $workers, array $tables, \Closure $work): array
+    {
+        return await_all_or_fail(array_map(static fn (int $worker) => spawn_thread(
+            static fn (): mixed => $work(new LocalStore($tables), $worker),
+            bootloader: local_store_thread_bootloader(),
+        ), range(1, $workers)));
+    }
+
     protected function tearDown(): void
     {
-        Carbon::setTestNow();
         Facade::clearResolvedInstances();
         Facade::setFacadeApplication(null);
 
@@ -63,7 +103,7 @@ class LocalStoreTest extends AsyncTestCase
         return $app;
     }
 
-    public function test_requests_of_one_worker_share_values(): void
+    public function test_requests_share_values(): void
     {
         $app = $this->appWithStores(['local' => ['driver' => 'local']]);
 
@@ -137,15 +177,16 @@ class LocalStoreTest extends AsyncTestCase
     #[DataProvider('writes')]
     public function test_every_write_keeps_to_the_limit(\Closure $write): void
     {
-        $store = new LocalStore(maxItems: 3);
+        $store = self::store(maxItems: 3);
 
         foreach (range(1, 10) as $i) {
-            $write($store, "key-{$i}");
+            $this->assertNotFalse($write($store, "key-{$i}"));
+            $this->assertSame(1, $store->get("key-{$i}"), 'the newest item was given up');
         }
 
         $kept = array_filter($store->many(array_map(static fn (int $i): string => "key-{$i}", range(1, 10))));
 
-        $this->assertSame(['key-8' => 1, 'key-9' => 1, 'key-10' => 1], $kept);
+        $this->assertCount(3, $kept);
     }
 
     /** @return array<string, array{\Closure(LocalStore): mixed}> */
@@ -153,80 +194,225 @@ class LocalStoreTest extends AsyncTestCase
     {
         return [
             'get' => [fn (LocalStore $store) => $store->get('old')],
-            'many' => [fn (LocalStore $store) => $store->many(['old'])],
+            'a second get, from what the worker keeps' => [fn (LocalStore $store) => [$store->get('old'), $store->get('old')]],
             'put' => [fn (LocalStore $store) => $store->put('old', 1, 60)],
-            'touch' => [fn (LocalStore $store) => $store->touch('old', 60)],
             'increment' => [fn (LocalStore $store) => $store->increment('old')],
         ];
     }
 
+    /** With no more items than are looked at for one to give up, it is exactly the one used longest ago. */
     #[DataProvider('uses')]
     public function test_the_least_recently_used_item_is_evicted(\Closure $use): void
     {
-        $store = new LocalStore(maxItems: 2);
+        $store = self::store(maxItems: 3);
         $store->put('old', 1, 60);
+        $store->put('text', 'text', 60);
+        $store->get('text');
         $store->put('idle', 1, 60);
 
+        // The time of use is kept to within 10 ms.
+        delay(20);
         $use($store);
+        $store->get('text');
         $store->put('new', 1, 60);
 
-        $this->assertNotNull($store->get('old'));
         $this->assertNull($store->get('idle'));
+        $this->assertNotNull($store->get('old'));
+        $this->assertNotNull($store->get('text'));
         $this->assertNotNull($store->get('new'));
-    }
-
-    /** One item left alone while others are read very often puts a long gap before the next to go. */
-    public function test_eviction_order_survives_a_long_run_of_hits(): void
-    {
-        $store = new LocalStore(maxItems: 3);
-        $store->put('idle', 1, 60);
-        $store->put('b', 1, 60);
-        $store->put('a', 1, 60);
-
-        for ($i = 0; $i < 1000; $i++) {
-            $store->get('b');
-            $store->get('a');
-        }
-
-        $store->put('c', 1, 60);
-        $store->put('d', 1, 60);
-
-        $this->assertSame(
-            ['idle' => null, 'b' => null, 'a' => 1, 'c' => 1, 'd' => 1],
-            $store->many(['idle', 'b', 'a', 'c', 'd']),
-        );
     }
 
     public function test_items_expire(): void
     {
-        Carbon::setTestNow('2026-01-01 00:00:00');
-        $store = new LocalStore();
+        $store = self::store();
 
-        $store->put('put', 1, 10);
-        $store->put('touched', 1, 10);
-        $store->put('counter', 1, 10);
-        $store->forever('forever', 1);
+        $store->put('put', 'v', 1);
+        $store->put('touched', 'v', 1);
+        $store->put('counter', 1, 1);
+        $store->add('added', 'v', 1);
+        $store->forget('forgotten');
+        $store->add('forgotten', 'v', 1);
+        $store->forever('forever', 'v');
+        $store->put('forever after', 'v', 1);
+        $store->forever('forever after', 'v');
         $store->touch('touched', 30);
         $store->increment('counter');
+        $keys = ['put', 'touched', 'counter', 'added', 'forgotten', 'forever', 'forever after'];
 
-        Carbon::setTestNow('2026-01-01 00:00:09');
-        $this->assertSame(
-            ['put' => 1, 'touched' => 1, 'counter' => 2, 'forever' => 1],
-            $store->many(['put', 'touched', 'counter', 'forever']),
-        );
+        $this->assertSame(array_combine($keys, ['v', 'v', 2, 'v', 'v', 'v', 'v']), $store->many($keys));
+        // Now the worker has copies of its own, which must go with the items.
+        $store->many($keys);
 
-        Carbon::setTestNow('2026-01-01 00:00:10');
-        $this->assertSame(
-            ['put' => null, 'touched' => 1, 'counter' => null, 'forever' => 1],
-            $store->many(['put', 'touched', 'counter', 'forever']),
-        );
+        delay(1100);
+        $this->assertSame(array_combine($keys, [null, 'v', null, null, null, 'v', 'v']), $store->many($keys));
         $this->assertFalse($store->touch('put', 30), 'an expired item came back');
         $this->assertTrue($store->add('put', 2, 10), 'an expired item held its key');
     }
 
+    public function test_long_keys_are_told_apart(): void
+    {
+        $store = self::store();
+        $keys = ['', str_repeat('k', 61), str_repeat('k', 62), str_repeat('k', 63), str_repeat('k', 200), str_repeat('k', 200).'2', "bin\0\xff", '17'];
+
+        foreach ($keys as $i => $key) {
+            $store->put($key, $i, 60);
+        }
+
+        foreach ($keys as $i => $key) {
+            $this->assertSame($i, $store->get($key));
+        }
+
+        $store->forget($keys[4]);
+        $this->assertSame([null, 5], [$store->get($keys[4]), $store->get($keys[5])]);
+    }
+
+    public function test_a_value_too_large_is_not_stored_and_does_not_leave_the_old_one(): void
+    {
+        $log = tempnam(sys_get_temp_dir(), 'spawn-local-cache');
+        $previous = (string) ini_set('error_log', $log);
+
+        try {
+            $store = self::store(maxBytes: 100);
+            $store->put('k', 'small', 60);
+
+            $this->assertFalse($store->put('k', str_repeat('x', 200), 60));
+            $this->assertNull($store->get('k'), 'the value that was to be replaced is still served');
+            $this->assertFalse($store->put('k', str_repeat('x', 200), 60));
+            $this->assertSame(1, substr_count(file_get_contents($log), 'max_bytes'));
+        } finally {
+            ini_set('error_log', $previous);
+            unlink($log);
+        }
+    }
+
+    /** @return array<string, array{mixed, int|float, int}> */
+    public static function sums(): array
+    {
+        return [
+            'nothing' => [null, 5, 5],
+            'a number' => [2, 5, 7],
+            'a number below zero' => [2, -5, -3],
+            'a numeric string' => ['2', 5, 7],
+            'a fraction' => [2.9, 5, 7],
+        ];
+    }
+
+    #[DataProvider('sums')]
+    public function test_increment(mixed $before, int|float $by, int $sum): void
+    {
+        $store = self::store();
+
+        if ($before !== null) {
+            $store->put('n', $before, 60);
+            $store->get('n');
+        }
+
+        $this->assertSame($sum, $store->increment('n', $by));
+        $this->assertSame($sum, $store->get('n'));
+        $this->assertSame($sum - 1, $store->decrement('n'));
+
+        $store->forget('n');
+        $this->assertSame(1, $store->increment('n'), 'a forgotten number was counted on');
+    }
+
+    /** A write leaves another version, by which every worker knows that its copy is old. */
+    public function test_workers_read_what_another_one_wrote(): void
+    {
+        $tables = LocalTables::make(100);
+        $store = new LocalStore($tables);
+        $store->put('object', (object) ['a' => 1], 60);
+        $store->put('list', ['a' => 1], 60);
+        $store->many(['object', 'list']);
+        $store->many(['object', 'list']);
+
+        [$seen] = $this->inWorkers(1, $tables, static function (LocalStore $store): array {
+            $seen = [$store->get('object')->a, $store->get('list')['a']];
+            $store->put('object', (object) ['a' => 2], 60);
+            $store->put('list', ['a' => 2], 60);
+            $store->put('new', 'n', 60);
+
+            return $seen;
+        });
+
+        $this->assertSame([1, 1], $seen);
+        $this->assertSame([2, 2, 'n'], [$store->get('object')->a, $store->get('list')['a'], $store->get('new')]);
+
+        $this->inWorkers(1, $tables, static fn (LocalStore $store) => $store->forget('object') && $store->flush());
+        $this->assertSame(['object' => null, 'list' => null], $store->many(['object', 'list']));
+    }
+
+    public function test_workers_count_together_and_add_once(): void
+    {
+        $tables = LocalTables::make(5000);
+
+        $added = $this->inWorkers(4, $tables, static function (LocalStore $store): int {
+            $added = 0;
+
+            for ($i = 0; $i < 2000; $i++) {
+                $store->increment('n');
+                $store->increment('fraction', 1.0);
+                $added += (int) $store->add("key-{$i}", 1, 60);
+            }
+
+            return $added;
+        });
+
+        $store = new LocalStore($tables);
+        $this->assertSame(8000, $store->get('n'));
+        $this->assertSame(8000, (int) $store->get('fraction'));
+        $this->assertSame(2000, array_sum($added));
+    }
+
+    /**
+     * Each worker reads a source, waits and stores; others change the source and forget the key. A
+     * reader must never get a value older than the source was when it began.
+     */
+    public function test_no_worker_brings_an_old_value_back(): void
+    {
+        $tables = LocalTables::make(100);
+        $source = new \Async\SharedTable(2);
+        $source->column('n', \Async\SharedTable::TYPE_INT);
+        $source->create();
+        $source->set('now', ['n' => 0]);
+        $source->set('done', ['n' => 0]);
+
+        $stale = $this->inWorkers(4, $tables, static function (LocalStore $store, int $worker) use ($source): int {
+            $stale = 0;
+            $until = hrtime(true) + 1_000_000_000;
+
+            while (hrtime(true) < $until) {
+                if ($worker === 1) {
+                    $source->incr('now', 'n');
+                    mt_rand(0, 20) === 0 ? $store->flush() : $store->forget('k');
+                    // From here on nobody may read what was there before.
+                    $source->set('done', ['n' => $source->get('now', 'n')]);
+                    // Now and then with no pause at all, to come between the steps of a put().
+                    mt_rand(0, 3) === 0 && usleep(mt_rand(0, 50));
+
+                    continue;
+                }
+
+                $before = $source->get('done', 'n');
+                $value = $store->get('k');
+
+                if ($value === null) {
+                    $value = ['is' => $source->get('now', 'n')];
+                    mt_rand(0, 3) === 0 && usleep(mt_rand(0, 50));
+                    $store->put('k', $value, 60);
+                } elseif ($value['is'] < $before) {
+                    $stale++;
+                }
+            }
+
+            return $stale;
+        });
+
+        $this->assertSame([0, 0, 0, 0], $stale);
+    }
+
     public function test_a_request_cannot_change_what_another_reads(): void
     {
-        $store = new LocalStore();
+        $store = self::store();
         $row = (object) ['name' => 'stored'];
         $element = 'stored';
         $list = ['nested' => ['row' => $row]];
@@ -244,17 +430,6 @@ class LocalStoreTest extends AsyncTestCase
         $this->assertSame('stored', $store->get('object')->name);
         $this->assertSame('stored', $store->get('list')['nested']['row']->name);
         $this->assertSame('stored', $store->get('references')['nested']['element']);
-    }
-
-    public function test_objects_are_shared_when_serialization_is_off(): void
-    {
-        $app = $this->appWithStores(['local' => ['driver' => 'local', 'serialize' => false]]);
-        $cache = $app->make('cache')->store('local');
-        $row = (object) [];
-
-        $cache->put('object', $row, 60);
-
-        $this->assertSame($row, $cache->get('object'));
     }
 
     public function test_add_admits_one_of_many_requests(): void
@@ -276,7 +451,7 @@ class LocalStoreTest extends AsyncTestCase
     public function test_a_value_read_before_an_invalidation_is_not_stored_after_it(): void
     {
         foreach (['forget' => 'k', 'flush' => null] as $method => $key) {
-            $store = new LocalStore();
+            $store = self::store();
             $source = 'old';
 
             $results = $this->runParallel([
@@ -307,7 +482,7 @@ class LocalStoreTest extends AsyncTestCase
 
     public function test_a_request_stores_what_it_made_after_its_own_invalidation(): void
     {
-        $store = new LocalStore();
+        $store = self::store();
 
         $this->assertSame(['k' => 'new', 'other' => 'other'], $this->inRequest(function () use ($store) {
             $store->many(['k', 'other']);
@@ -327,65 +502,106 @@ class LocalStoreTest extends AsyncTestCase
         }));
     }
 
-    /** Invalidations are remembered for as many keys as the store holds; past that the older ones count as all keys. */
-    public function test_a_stale_value_is_refused_after_many_other_invalidations(): void
+    /** A full table has no row for a key it does not hold, and gives up no item for it. */
+    public function test_a_stale_value_is_refused_when_the_table_was_full(): void
     {
-        $store = new LocalStore(maxItems: 2);
+        $store = self::store(maxItems: 1);
+        $store->put('holds the row', 1, 60);
 
-        $stored = $this->runParallel([
+        $results = $this->runParallel([
             'fills' => function () use ($store) {
                 $store->get('k');
                 delay(20);
 
                 return $store->put('k', 'old', 60);
             },
-            'invalidates' => function () use ($store) {
+            'updates' => function () use ($store) {
                 delay(5);
-                foreach (['k', 'a', 'b', 'c'] as $key) {
-                    $store->forget($key);
+                $store->forget('k');
+            },
+        ]);
+
+        $this->assertFalse($results['fills']);
+        $this->assertSame(1, $store->get('holds the row'));
+    }
+
+    /** The row that says a key was forgotten may be given up like any other. */
+    public function test_a_stale_value_is_refused_after_the_table_forgot_about_it(): void
+    {
+        $store = self::store(maxItems: 2);
+
+        $results = $this->runParallel([
+            'fills' => function () use ($store) {
+                $store->get('k');
+                delay(20);
+
+                return $store->put('k', 'old', 60);
+            },
+            'updates' => function () use ($store) {
+                delay(5);
+                $store->forget('k');
+
+                foreach (range(1, 5) as $i) {
+                    $store->put("key-{$i}", 1, 60);
                 }
             },
         ]);
 
-        $this->assertFalse($stored['fills']);
+        $this->assertFalse($results['fills']);
     }
 
-    public function test_locks_are_shared_by_the_worker_and_expired_ones_do_not_pile_up(): void
+    public function test_a_lock_is_held_by_one_worker(): void
     {
-        $app = $this->appWithStores(['local' => ['driver' => 'local']]);
+        $tables = LocalTables::make(10);
 
-        $results = $this->runParallel([
-            'holds' => function () use ($app) {
-                $lock = $app->make('cache')->store('local')->lock('job', 60);
-                $held = $lock->get();
-                delay(20);
-                $lock->release();
+        $held = $this->inWorkers(4, $tables, static function (LocalStore $store): int {
+            $overlaps = 0;
 
-                return $held;
-            },
-            'waits' => function () use ($app) {
-                delay(5);
+            for ($i = 0; $i < 300; $i++) {
+                $lock = $store->lock('job', 60);
 
-                return $app->make('cache')->store('local')->lock('job', 60)->get();
-            },
-        ]);
+                if ($lock->get()) {
+                    $overlaps += $store->increment('holders') === 1 ? 0 : 1;
+                    $store->decrement('holders');
+                    $lock->release();
+                }
+            }
 
-        $this->assertSame(['holds' => true, 'waits' => false], $results);
+            return $overlaps;
+        });
 
-        Carbon::setTestNow('2026-01-01 00:00:00');
-        $store = new LocalStore();
-        $this->assertTrue($store->lock('kept')->get());
-
-        for ($i = 0; $i < 5000; $i++) {
-            $store->lock("lock-{$i}", 1)->get();
-            Carbon::setTestNow(Carbon::now()->addSeconds(2));
-        }
-
-        $this->assertLessThanOrEqual(1000, count($store->locks));
-        $this->assertFalse($store->lock('kept')->get(), 'a lock without an expiry was swept');
+        $this->assertSame([0, 0, 0, 0], $held);
     }
 
-    public function test_tags_are_refused_rather_than_kept_apart_per_worker(): void
+    public function test_a_lock_belongs_to_its_owner(): void
+    {
+        $store = self::store(maxLocks: 1);
+        $lock = $store->lock('job', 1);
+        $other = $store->lock('job', 60);
+
+        $this->assertTrue($lock->get());
+        $this->assertFalse($other->get());
+        $this->assertFalse($other->release());
+        $this->assertFalse($other->refresh());
+        $this->assertTrue($store->restoreLock('job', $lock->owner())->isOwnedByCurrentProcess());
+        $previous = (string) ini_set('error_log', '/dev/null');
+        $this->assertFalse($store->lock('no room', 60)->get(), 'a lock was given without a row to hold it');
+        ini_set('error_log', $previous);
+
+        $this->assertTrue($lock->refresh(60));
+        delay(1100);
+        $this->assertFalse($other->get(), 'a refreshed lock expired');
+        $this->assertTrue($lock->refresh(1));
+        delay(1100);
+        $this->assertTrue($other->get(), 'an expired lock was still held');
+
+        $store->flush();
+        $this->assertTrue($other->isLocked(), 'flush() let a lock go');
+        $store->flushLocks();
+        $this->assertFalse($other->isLocked());
+    }
+
+    public function test_tags_are_refused(): void
     {
         $app = $this->appWithStores(['local' => ['driver' => 'local']]);
 
@@ -396,7 +612,7 @@ class LocalStoreTest extends AsyncTestCase
     /** forget() suspends to send its message, and the row may change once more meanwhile. */
     public function test_an_invalidation_after_ones_own_refuses_the_value_made_before_it(): void
     {
-        $store = new LocalStore();
+        $store = self::store();
 
         $results = $this->runParallel([
             'first' => function () use ($store) {
@@ -417,7 +633,7 @@ class LocalStoreTest extends AsyncTestCase
     /** The rate limiter's first hit after somebody's clear() is an add(), and must take. */
     public function test_a_refusal_is_for_put_alone_and_only_once(): void
     {
-        $store = new LocalStore();
+        $store = self::store();
 
         $results = $this->runParallel([
             'request' => function () use ($store) {
@@ -442,7 +658,8 @@ class LocalStoreTest extends AsyncTestCase
 
     public function test_no_room_switches_the_cache_off(): void
     {
-        $store = new LocalStore(maxItems: 0);
+        $app = $this->appWithStores(['local' => ['driver' => 'local', 'max_items' => 0]]);
+        $store = $app->make('cache')->store('local')->getStore();
 
         $this->assertFalse($store->put('k', 1, 60));
         $this->assertFalse($store->add('k', 1, 60));
@@ -452,7 +669,7 @@ class LocalStoreTest extends AsyncTestCase
 
     public function test_values_that_look_like_a_miss_are_kept(): void
     {
-        $store = new LocalStore();
+        $store = self::store();
 
         foreach ([false, 0, '', []] as $value) {
             $store->put('k', $value, 60);
@@ -476,7 +693,7 @@ class LocalStoreTest extends AsyncTestCase
     /** remember() takes a stored null for none and reads the source again. */
     public function test_a_stored_null_does_not_let_a_stale_value_in(): void
     {
-        $store = new LocalStore();
+        $store = self::store();
         $store->put('k', null, 60);
 
         $results = $this->runParallel([
@@ -519,26 +736,6 @@ class LocalStoreTest extends AsyncTestCase
         $this->assertFalse($results['fills'], 'the clone counts its own invalidations');
     }
 
-    public function test_a_destructor_may_use_the_store(): void
-    {
-        $store = new LocalStore(copiesObjects: false);
-        $store->put('k', new class($store) {
-            public function __construct(private readonly LocalStore $store)
-            {
-            }
-
-            public function __destruct()
-            {
-                $this->store->forget('k');
-            }
-        }, 60);
-
-        $store->put('k', 'next', 60);
-        $store->put('k', 'last', 60);
-
-        $this->assertSame('last', $store->get('k'));
-    }
-
     /** @return array<string, array{\Closure(object): mixed}> */
     public static function placesToHide(): array
     {
@@ -556,7 +753,7 @@ class LocalStoreTest extends AsyncTestCase
     {
         $refused = unserialize(serialize(new \DateTimeZone('UTC')), ['allowed_classes' => false]);
         $this->assertInstanceOf(\__PHP_Incomplete_Class::class, $refused);
-        $store = new LocalStore();
+        $store = self::store();
 
         $this->assertFalse($store->put('k', $hide($refused), 60));
         $this->assertFalse($store->add('k', $hide($refused), 60));
@@ -568,7 +765,7 @@ class LocalStoreTest extends AsyncTestCase
     {
         $value = (object) [];
         $reference = \WeakReference::create($value);
-        $map = new \Spawn\Laravel\Cache\BoundedMap(1);
+        $map = new BoundedMap(1);
         $map->put('k', $value);
 
         unset($map, $value);
@@ -580,9 +777,83 @@ class LocalStoreTest extends AsyncTestCase
     {
         $value = (object) ['a' => 1];
         $value->self = $value;
-        $store = new LocalStore();
+        $store = self::store();
 
         $this->assertTrue($store->put('k', $value, 60));
         $this->assertSame($store->get('k')->a, $store->get('k')->self->self->a);
+    }
+
+    /** The table has no order of its own, but what a worker keeps does. */
+    public function test_a_map_gives_up_the_entry_used_longest_ago(): void
+    {
+        $map = new BoundedMap(3);
+        $map->put('idle', 1);
+        $map->put('b', 1);
+        $map->put('a', 1);
+
+        // Leaves a long gap in the numbers before the next to go.
+        for ($i = 0; $i < 1000; $i++) {
+            $map->markUsed('b');
+            $map->markUsed('a');
+        }
+
+        $map->put('c', 1);
+        $map->put('d', 1);
+
+        $this->assertSame([null, null, 1, 1, 1], array_map($map->peek(...), ['idle', 'b', 'a', 'c', 'd']));
+    }
+
+    public function test_a_worker_keeps_few_items_and_reads_the_rest(): void
+    {
+        $store = self::store(workerItems: 1);
+
+        foreach (['a', 'b', 'c'] as $key) {
+            $store->put($key, (object) ['is' => $key], 60);
+        }
+
+        for ($i = 0; $i < 3; $i++) {
+            foreach (['a', 'b', 'c'] as $key) {
+                $this->assertSame($key, $store->get($key)->is);
+                $this->assertSame($key, $store->get($key)->is);
+            }
+        }
+    }
+
+    /** What a server hands to its workers, which make their application after it. */
+    public function test_an_application_takes_the_tables_of_its_server(): void
+    {
+        $config = ['local' => ['driver' => 'local'], 'other' => ['driver' => 'array']];
+        $server = $this->appWithStores($config, worker: false);
+        $tables = $server->make(LocalTables::class)->all($server->make('config'));
+        $this->assertSame(['local'], array_keys($tables));
+
+        $server->make('cache')->store('local')->put('k', 'shared', 60);
+
+        try {
+            LocalTables::adopt($tables);
+            $worker = $this->appWithStores($config);
+
+            $this->assertSame('shared', $worker->make('cache')->store('local')->get('k'));
+        } finally {
+            (new \ReflectionProperty(LocalTables::class, 'adopted'))->setValue(null, null);
+        }
+
+        $this->assertNull($this->appWithStores($config)->make('cache')->store('local')->get('k'), 'two applications share a cache');
+    }
+
+    /** An item in use must outlive any number of new ones that nobody asks for again. */
+    public function test_an_item_in_use_survives_a_stream_of_new_ones(): void
+    {
+        $store = self::store(maxItems: 1000);
+        $store->put('used', 'v', 60);
+
+        for ($i = 0; $i < 20; $i++) {
+            for ($n = 0; $n < 200; $n++) {
+                $store->put("new-{$i}-{$n}", 1, 60);
+            }
+
+            delay(11);
+            $this->assertSame('v', $store->get('used'), "given up after {$i} rounds");
+        }
     }
 }

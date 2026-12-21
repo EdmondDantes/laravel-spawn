@@ -5,22 +5,20 @@ namespace Spawn\Laravel\Tests;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Drives {@see tests/e2e/run_local_cache.php}: two workers whose `local` cache stores invalidate
- * each other, reloaded with SIGHUP and stopped with SIGTERM.
+ * Drives {@see tests/e2e/run_local_cache.php}: two workers with one `local` cache, reloaded
+ * with SIGHUP and stopped with SIGTERM.
  */
 class LocalCacheE2ETest extends TestCase
 {
-    public function test_workers_invalidate_each_other_and_stop_cleanly(): void
+    public function test_workers_share_the_cache(): void
     {
         if (!class_exists(\TrueAsync\HttpServer::class)) {
             $this->markTestSkipped('The true_async_server extension is not loaded.');
         }
 
-        if (!class_exists(\Redis::class) || !($fp = @stream_socket_client('tcp://127.0.0.1:6379', $errno, $error, 1))) {
-            $this->markTestSkipped('No Redis server at 127.0.0.1:6379.');
+        if (!class_exists(\Async\SharedTable::class)) {
+            $this->markTestSkipped('This build of TrueAsync has no Async\\SharedTable.');
         }
-
-        fclose($fp);
 
         $runner = __DIR__ . '/e2e/run_local_cache.php';
 

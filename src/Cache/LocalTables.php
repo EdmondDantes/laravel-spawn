@@ -1,0 +1,127 @@
+<?php
+
+namespace Spawn\Laravel\Cache;
+
+use Async\SharedTable;
+use Illuminate\Contracts\Config\Repository;
+use RuntimeException;
+
+/**
+ * The tables behind the `local` cache stores of an application.
+ *
+ * A table reaches a worker thread only with the closure the thread starts with, so a server of
+ * several workers makes the tables first and hands them over with {@see all()} and {@see adopt()}.
+ * Anywhere else an application makes its own on first use.
+ *
+ * @internal
+ *
+ * @phpstan-type Tables array{items: SharedTable, locks: SharedTable, marks: SharedTable, maxBytes: int}
+ */
+final class LocalTables
+{
+    private const MAX_ITEMS = 1000;
+    private const MAX_BYTES = 65536;
+    private const MAX_LOCKS = 1000;
+
+    /** The longest owner of a lock, in bytes. */
+    public const OWNER_BYTES = 255;
+
+    /** @var array<string, Tables>|null  what the server handed to this thread, null outside its workers */
+    private static ?array $adopted = null;
+
+    /** @var array<string, Tables> */
+    private array $made = [];
+
+    /**
+     * Take the tables of the server. Called in a new worker before it has an application.
+     *
+     * @param  array<string, Tables>  $tables
+     */
+    public static function adopt(array $tables): void
+    {
+        self::$adopted = $tables;
+    }
+
+    /**
+     * The tables of every `local` store in the configuration, by the store's name.
+     *
+     * @return array<string, Tables>
+     */
+    public function all(Repository $config): array
+    {
+        if (! class_exists(SharedTable::class)) {
+            return [];
+        }
+
+        $tables = [];
+
+        foreach ($config->get('cache.stores', []) as $name => $store) {
+            if (($store['driver'] ?? null) === 'local' && (int) ($store['max_items'] ?? self::MAX_ITEMS) > 0) {
+                $tables[$name] = $this->of($name, $store);
+            }
+        }
+
+        return $tables;
+    }
+
+    /**
+     * @param  array<string, mixed>  $config  an entry of `cache.stores`
+     * @return Tables
+     */
+    public function of(string $store, array $config): array
+    {
+        $maxItems = (int) ($config['max_items'] ?? self::MAX_ITEMS);
+        $maxBytes = (int) ($config['max_bytes'] ?? self::MAX_BYTES);
+
+        if (isset(self::$adopted[$store])) {
+            $adopted = self::$adopted[$store];
+
+            if ($adopted['items']->getSize() !== $maxItems || $adopted['maxBytes'] !== $maxBytes) {
+                error_log("[async] cache store '{$store}' keeps the size it had when the server started; a new one takes a restart");
+            }
+
+            return $adopted;
+        }
+
+        if (isset($this->made[$store])) {
+            return $this->made[$store];
+        }
+
+        if (self::$adopted !== null) {
+            error_log("[async] cache store '{$store}' was not in the configuration when the server started, so each "
+                .'worker has one of its own until a restart');
+        }
+
+        return $this->made[$store] = self::make($maxItems, $maxBytes, (int) ($config['max_locks'] ?? self::MAX_LOCKS));
+    }
+
+    /**
+     * @return Tables
+     */
+    public static function make(int $maxItems = self::MAX_ITEMS, int $maxBytes = self::MAX_BYTES, int $maxLocks = self::MAX_LOCKS): array
+    {
+        if (! class_exists(SharedTable::class)) {
+            throw new RuntimeException('The local cache driver needs Async\SharedTable, which this build of TrueAsync does not have. Update TrueAsync, or give the store another driver.');
+        }
+
+        // What each column is for is said in LocalStore.
+        $items = new SharedTable(max(1, $maxItems));
+        $items->column('kind', SharedTable::TYPE_INT);
+        $items->column('number', SharedTable::TYPE_INT);
+        $items->column('version', SharedTable::TYPE_INT);
+        $items->column('forgotten', SharedTable::TYPE_INT);
+        $items->column('used', SharedTable::TYPE_INT);
+        $items->column('value', SharedTable::TYPE_STRING, max(1, $maxBytes));
+        $items->create();
+
+        $locks = new SharedTable(max(1, $maxLocks));
+        $locks->column('owner', SharedTable::TYPE_STRING, self::OWNER_BYTES);
+        $locks->create();
+
+        $marks = new SharedTable(1);
+        $marks->column('forgotten', SharedTable::TYPE_INT);
+        $marks->create();
+
+        return ['items' => $items, 'locks' => $locks, 'marks' => $marks, 'maxBytes' => $maxBytes];
+    }
+}

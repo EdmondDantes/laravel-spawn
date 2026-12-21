@@ -2,199 +2,231 @@
 
 namespace Spawn\Laravel\Cache;
 
-use Illuminate\Cache\ArrayLock;
+use Async\SharedTable;
 use Illuminate\Cache\RetrievesMultipleKeys;
 use Illuminate\Contracts\Cache\CanFlushLocks;
 use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Cache\Store;
-use Illuminate\Support\Carbon;
 use ReflectionReference;
-use WeakReference;
 
 use function Async\coroutine_context;
 
 /**
- * A cache in the worker's memory, shared by every request the worker serves.
+ * A cache in the memory of the process, shared by all workers of a server and every request of theirs.
  *
- * The opposite of {@see AsyncArrayStore}, which belongs to one request. It holds at most
- * `$maxItems` items and evicts the least recently used one to take another, so a write never
- * fails for lack of room.
+ * The opposite of {@see AsyncArrayStore}, which belongs to one request. The values are in an
+ * {@see SharedTable}, serialized, because an object lives in one thread. What a worker has read it
+ * also keeps as built, and hands out for as long as the table says that the value is the same one:
+ * such a read copies a number from the table instead of the value.
  *
- * A write reaches this worker only: each worker fills its own copy. forget() and flush() reach
- * the other workers and processes when the store has an {@see InvalidationChannel}.
+ * It holds a fixed number of items and gives up one of those used longest ago to take another, so a
+ * write does not fail for lack of room.
  *
- * Laravel's ArrayStore is not the parent on purpose: its increment(), touch() and tags() write
- * past the limit, the eviction order and the invalidation. Tags are not supported, because their
- * identifiers are random and every worker would have its own.
+ * The columns of an item:
+ *  - kind: what the row is, one of the constants below;
+ *  - number: the value of a NUMBER, so that increment() is one step of the table;
+ *  - value: any other value, serialized;
+ *  - version: another random number for each value written, by which a worker knows its copy is current;
+ *  - forgotten: when the key was last forgotten. A write leaves it, see {@see put()};
+ *  - used: when the item was last used, to within 10 ms.
+ * Times are hrtime(), one clock for all threads.
  */
 final class LocalStore implements CanFlushLocks, LockProvider, Store
 {
     use RetrievesMultipleKeys;
 
+    /** Zero on purpose: incr() of the table makes a missing row with nothing but the number. */
+    private const NUMBER = 0;
+    private const SERIALIZED = 1;
+
+    /** No value: the row remembers that the key was forgotten, or holds one that is not to be seen yet. */
+    private const FORGOTTEN = 2;
+
+    /** Seconds such a row lives: a value takes less to make, or is stored without the check in put(). */
+    private const FORGOTTEN_TTL = 300;
+
+    /** How a worker keeps a value it has read: as it is, as a template of copies, serialized, or not yet at all. */
+    private const AS_IS = 0;
+    private const TEMPLATE = 1;
+    private const STRING = 2;
+    private const SEEN_ONCE = 3;
+
+    /** How exact the time of use is, in nanoseconds: a hit writes to the table no more often than this. */
+    private const USE_PRECISION = 10_000_000;
+
+    /** How many items are looked at to give up the one of them used longest ago. */
+    private const EVICTION_SAMPLE = 8;
+
+    /** How often an operation starts over because another worker was faster. */
+    private const ATTEMPTS = 1000;
+
     /** How many missed keys one coroutine is remembered by, so that a long-lived one cannot collect them. Older ones are unguarded. */
     private const MISSES_PER_COROUTINE = 1000;
 
-    /** How an item's value is kept: as it is, as a template of copies, or serialized. */
-    private const AS_IS = 0;
-    private const TEMPLATE = 1;
-    private const SERIALIZED = 2;
-
-    /** Below this many locks the expired ones are not worth looking for. */
-    private const LOCK_SWEEP_MINIMUM = 1000;
-
     private static int $nextId = 0;
 
-    /**
-     * Read and written by {@see ArrayLock}.
-     *
-     * @var array<array-key, array{owner: ?string, expiresAt: ?Carbon}>
-     */
-    public array $locks = [];
+    private readonly SharedTable $items;
 
-    private int $lockSweepAt = self::LOCK_SWEEP_MINIMUM;
+    private readonly SharedTable $locks;
 
-    /** @var BoundedMap<array{value: mixed, kept: int, expiresAt: float|int}> */
-    private readonly BoundedMap $items;
+    /** One row, `all`: when all keys were last forgotten. */
+    private readonly SharedTable $marks;
 
-    private readonly InvalidationLog $invalidations;
+    private readonly int $maxBytes;
 
-    /** With no room for a single item the cache is switched off. */
-    private readonly bool $storesNothing;
-
-    private bool $ownsChannel = true;
+    /** @var BoundedMap<array{version: int, kept: int, value: mixed, used: int}>  what this worker has read */
+    private readonly BoundedMap $read;
 
     private readonly string $missesKey;
 
     private readonly bool $tracksMisses;
 
+    private bool $sizeReported = false;
+
     /**
-     * @param  bool  $copiesObjects  give each reader copies of the objects in a value, so that no request
-     *                               changes what another one reads
+     * @param  array{items: SharedTable, locks: SharedTable, marks: SharedTable, maxBytes: int}  $tables  see {@see LocalTables}
+     * @param  bool  $storesNothing  switch the cache off; locks work on
+     * @param  int  $workerItems  how many items each worker also keeps as built
      */
-    public function __construct(
-        int $maxItems = 1000,
-        private readonly bool $copiesObjects = true,
-        private readonly ?InvalidationChannel $channel = null,
-    ) {
-        $this->storesNothing = $maxItems < 1;
-        $this->items = new BoundedMap(max(1, $maxItems));
-        $this->invalidations = new InvalidationLog(max(1, $maxItems));
+    public function __construct(array $tables, private readonly bool $storesNothing = false, int $workerItems = 200)
+    {
+        ['items' => $this->items, 'locks' => $this->locks, 'marks' => $this->marks, 'maxBytes' => $this->maxBytes] = $tables;
+
+        $this->read = new BoundedMap(max(1, $workerItems));
         $this->missesKey = 'spawn.cache.local.misses.'.(++self::$nextId);
         $this->tracksMisses = function_exists('Async\coroutine_context');
-
-        // Weakly: the subscriber's coroutine outlives every request, and must not keep the store alive.
-        $store = WeakReference::create($this);
-
-        $this->channel?->onInvalidation(static function (?string $key) use ($store): void {
-            $key === null ? $store->get()?->dropAll() : $store->get()?->drop($key);
-        });
-    }
-
-    public function __destruct()
-    {
-        if ($this->ownsChannel) {
-            $this->channel?->stop();
-        }
-    }
-
-    /** Laravel clones the repository of a cache-based session. The clone shares its items and invalidations, and has locks of its own. */
-    public function __clone()
-    {
-        $this->ownsChannel = false;
     }
 
     public function get($key)
     {
-        $item = $this->live($key);
+        // Before the table is looked at: a forget() from here on is one this read may have missed.
+        $now = hrtime(true);
+        $row = self::rowKey($key);
+        $version = $this->items->get($row, 'version');
 
-        if ($item === null) {
-            $this->recordMiss($key);
+        if ($version === false) {
+            $this->read->remove($row);
 
-            return null;
+            return $this->missed($row, $now);
         }
 
-        $this->items->markUsed($key);
+        $own = $this->read->peek($row);
 
-        // remember() makes the value anew for a null that was stored, as for none.
-        if ($item['value'] === null) {
-            $this->recordMiss($key);
+        if ($own === null || $own['version'] !== $version || $own['kept'] === self::SEEN_ONCE) {
+            return $this->readItem($row, $now);
         }
 
-        // For a store filled at boot, before the worker could listen.
-        $this->channel?->listen();
+        $this->read->markUsed($row);
+
+        if ($now - $own['used'] > self::USE_PRECISION) {
+            $this->items->update($row, ['used' => $now]);
+            $own['used'] = $now;
+            $this->read->put($row, $own);
+        }
+
+        if ($own['value'] === null) {
+            return $this->missed($row, $now);
+        }
 
         // Last: a class's own __unserialize() may suspend.
-        return $this->read($item);
+        return self::built($own);
     }
 
     /**
-     * Store an item, unless this coroutine missed the key and the key was invalidated since:
-     * the value was then read from a source that has changed, and storing it would undo the
-     * invalidation. A value with an object that another store refused to build is not stored either.
+     * Store an item, unless this coroutine missed the key and the key was forgotten since, by any
+     * worker: the value was then read from a source that has changed, and storing it would undo the
+     * forget(). A value too large for the table, or with an object that another store refused to
+     * build, is not stored either, and the item it was to replace goes.
+     *
      * False says the value was not stored.
      */
     public function put($key, $value, $seconds)
     {
-        if ($this->storesNothing) {
+        // First: a class's own __serialize() may suspend, and the key be forgotten meanwhile.
+        $columns = $this->columns($key, $value);
+        $row = self::rowKey($key);
+        $missedAt = $this->misses()?->remove($row);
+
+        if ($columns === null) {
+            $this->items->del($row);
+
             return false;
         }
 
-        // First: a class's own __serialize() may suspend, and the key be invalidated meanwhile.
-        $item = $this->item($value, $this->expiration($seconds));
+        if ($missedAt === null) {
+            return $this->write($row, $columns, $seconds);
+        }
 
-        if ($item === null) {
+        // Written unseen first: a forget() that comes before it is found below, and one that comes
+        // after it changes the version, so the last step fails.
+        if ($this->forgottenSince($row, $missedAt)
+            || ! $this->write($row, ['kind' => self::FORGOTTEN] + $columns, $seconds)) {
             return false;
         }
 
-        $missedAt = $this->misses()?->remove($key);
+        $unseen = ['kind' => self::FORGOTTEN, 'version' => $columns['version']];
 
-        if ($missedAt !== null && $this->invalidations->isSince($key, $missedAt)) {
-            return false;
+        if (! $this->forgottenSince($row, $missedAt)) {
+            return $this->items->cmpset($row, $unseen, ['kind' => $columns['kind']]);
         }
 
-        $this->write($key, $item);
+        if ($this->items->cmpset($row, $unseen, self::noValue())) {
+            $this->items->expire($row, self::FORGOTTEN_TTL);
+        }
 
-        return true;
+        return false;
     }
 
     /**
-     * Store an item if the key has none. Nothing suspends between the look and the write, so of
-     * the coroutines of one worker exactly one succeeds.
+     * Store an item if the key has none. Of all requests of all workers exactly one succeeds.
      */
     public function add(string $key, mixed $value, int $seconds): bool
     {
-        if ($this->storesNothing) {
-            return false;
-        }
+        $columns = $this->columns($key, $value);
 
-        $item = $this->item($value, $this->expiration($seconds));
-
-        if ($item === null || $this->live($key) !== null) {
-            return false;
-        }
-
-        $this->misses()?->remove($key);
-        $this->write($key, $item);
-
-        return true;
+        return $columns !== null && $this->addRow(self::rowKey($key), $columns, $seconds);
     }
 
     public function increment($key, $value = 1)
     {
-        $item = $this->live($key);
-
-        if ($item === null) {
-            $this->misses()?->remove($key);
-            $this->write($key, $this->item($value, 0));
-
+        if ($this->storesNothing) {
             return $value;
         }
 
-        $incremented = ((int) $this->read($item)) + $value;
+        $row = self::rowKey($key);
 
-        $this->write($key, $this->item($incremented, $item['expiresAt']));
+        for ($attempt = 0; $attempt < self::ATTEMPTS; $attempt++) {
+            $item = $this->items->get($row);
 
-        return $incremented;
+            if ($item === false || $item['kind'] === self::FORGOTTEN) {
+                if ($this->addRow($row, $this->columns($key, $value) ?? [], 0)) {
+                    return $value;
+                }
+
+                continue;
+            }
+
+            if ($item['kind'] === self::NUMBER && is_int($value)) {
+                $sum = $this->items->incr($row, 'number', $value);
+
+                if ($sum !== false) {
+                    $this->markUsed($row, $item['used']);
+
+                    return $sum;
+                }
+
+                continue;
+            }
+
+            $sum = (int) ($item['kind'] === self::NUMBER ? $item['number'] : unserialize($item['value'])) + $value;
+            $expected = ['kind' => $item['kind'], 'number' => $item['number'], 'version' => $item['version']];
+
+            if ($this->items->cmpset($row, $expected, $this->columns($key, $sum) ?? [])) {
+                return $sum;
+            }
+        }
+
+        return false;
     }
 
     public function decrement($key, $value = 1)
@@ -209,44 +241,38 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 
     public function touch($key, $seconds)
     {
-        $item = $this->live($key);
+        $row = self::rowKey($key);
 
-        if ($item === null) {
-            return false;
-        }
-
-        $item['expiresAt'] = $this->expiration($seconds);
-
-        $this->items->put($key, $item);
-
-        return true;
+        return $this->holds($row) && $this->items->expire($row, max(0, $seconds));
     }
 
-    /**
-     * Remove an item here and, with an invalidation channel, everywhere else. The others are told
-     * even when this worker has no such item. Whether they had it is not known, so the answer then
-     * is whether they were told, now or as soon as Redis is back.
-     */
     public function forget($key)
     {
-        $existed = $this->live($key) !== null;
+        $row = self::rowKey($key);
+        $existed = $this->holds($row);
+        $now = hrtime(true);
 
-        $this->drop($key);
+        if (! $this->items->set($row, ['forgotten' => $now, 'used' => $now] + self::noValue(), self::FORGOTTEN_TTL)) {
+            // A full table has no row to say it with. No item is given up for that: all keys count as forgotten.
+            $this->markAllForgotten($now);
+        }
 
-        // What this coroutine stores next was made after its own forget(), but the message below
-        // suspends, and somebody else's forget() may arrive before that.
-        $this->recordMiss($key);
+        $this->read->remove($row);
 
-        return $this->channel === null ? $existed : $this->channel->publishForget($key);
+        // What this coroutine stores next was made after its own forget().
+        $this->recordMiss($row, hrtime(true));
+
+        return $existed;
     }
 
-    /** Remove every item here and, with an invalidation channel, everywhere else. */
     public function flush()
     {
-        $this->dropAll();
+        $this->markAllForgotten(hrtime(true));
+        $this->items->clear();
+        $this->read->clear();
         $this->misses()?->clear();
 
-        return $this->channel === null || $this->channel->publishFlush();
+        return true;
     }
 
     public function getPrefix()
@@ -257,9 +283,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 
     public function lock($name, $seconds = 0, $owner = null)
     {
-        $this->sweepLocks();
-
-        return new ArrayLock($this, $name, $seconds, $owner);
+        return new SharedLock($this->locks, self::rowKey($name), $name, $seconds, $owner);
     }
 
     public function restoreLock($name, $owner)
@@ -269,7 +293,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 
     public function flushLocks(): bool
     {
-        $this->locks = [];
+        $this->locks->clear();
 
         return true;
     }
@@ -280,100 +304,227 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
     }
 
     /**
-     * Drop every item unless other processes' invalidations reach this one. A queue worker is
-     * long-lived and listens to nobody, so it starts each job with an empty store.
+     * The table takes keys of 1 to 63 bytes. The first byte keeps a short key from being the hash
+     * of a long one.
      */
-    public function dropUnlessListening(): void
+    private static function rowKey(string $key): string
     {
-        if ($this->channel !== null && ! $this->channel->isListening()) {
-            $this->dropAll();
-            // A queue worker runs every job in one coroutine: what one missed is not the next one's.
-            $this->misses()?->clear();
-        }
-    }
-
-    private function drop(string $key): void
-    {
-        $this->items->remove($key);
-        $this->invalidations->record($key);
-    }
-
-    private function dropAll(): void
-    {
-        $this->items->clear();
-        $this->invalidations->recordAll();
+        return strlen($key) < 63 ? '='.$key : '#'.hash('sha256', $key, true);
     }
 
     /**
-     * @return array{value: mixed, kept: int, expiresAt: float|int}|null
+     * Read the value itself from the table.
      */
-    private function live(string $key): ?array
+    private function readItem(string $row, int $now): mixed
     {
-        $item = $this->items->peek($key);
+        $item = $this->items->get($row);
 
-        if ($item !== null && $item['expiresAt'] !== 0 && $this->now() >= $item['expiresAt']) {
-            $this->items->remove($key);
+        if ($item === false || $item['kind'] === self::FORGOTTEN) {
+            $this->read->remove($row);
 
-            return null;
+            return $this->missed($row, $now);
         }
 
-        return $item;
+        $this->markUsed($row, $item['used'], $now);
+
+        if ($item['kind'] === self::NUMBER) {
+            return $item['number'];
+        }
+
+        $own = ['version' => $item['version'], 'kept' => self::SEEN_ONCE, 'value' => true, 'used' => $now];
+        $before = $this->read->peek($row);
+
+        // Read again, so the work of making a template will pay.
+        if ($before !== null && $before['version'] === $item['version']) {
+            $template = ObjectTemplate::ofSerialized($item['value']);
+            $own['kept'] = $template === null ? self::STRING : self::TEMPLATE;
+            $own['value'] = $template ?? $item['value'];
+            $this->read->put($row, $own);
+
+            return self::built($own);
+        }
+
+        $value = unserialize($item['value']);
+
+        if (! self::isShared($value)) {
+            $own['kept'] = self::AS_IS;
+            $own['value'] = $value;
+        }
+
+        $this->read->put($row, $own);
+
+        return $value ?? $this->missed($row, $now);
     }
 
     /**
-     * @return array{value: mixed, kept: int, expiresAt: float|int}|null  null for a value not to be stored
+     * @param  array{version: int, kept: int, value: mixed, used: int}  $own
      */
-    private function item(mixed $value, float|int $expiresAt): ?array
+    private static function built(array $own): mixed
     {
-        $kept = self::AS_IS;
-
-        if ($this->copiesObjects && self::isShared($value)) {
-            $serialized = serialize($value);
-
-            // Not before: serialize() is what fills in a lazy object.
-            if (self::holdsRefused($value)) {
-                return null;
-            }
-
-            $value = $serialized;
-            $template = ObjectTemplate::ofSerialized($value);
-            $value = $template ?? $value;
-            $kept = $template === null ? self::SERIALIZED : self::TEMPLATE;
-        }
-
-        return ['value' => $value, 'kept' => $kept, 'expiresAt' => $expiresAt];
-    }
-
-    /**
-     * @param  array{value: mixed, kept: int, expiresAt: float|int}  $item
-     */
-    private function read(array $item): mixed
-    {
-        return match ($item['kept']) {
-            self::AS_IS => $item['value'],
-            self::TEMPLATE => $item['value']->copy(),
-            self::SERIALIZED => unserialize($item['value']),
+        return match ($own['kept']) {
+            self::AS_IS => $own['value'],
+            self::TEMPLATE => $own['value']->copy(),
+            self::STRING => unserialize($own['value']),
         };
     }
 
     /**
-     * @param  array{value: mixed, kept: int, expiresAt: float|int}  $item
+     * What the table is to hold for a value, null when it cannot.
+     *
+     * @return array<string, int|string>|null
      */
-    private function write(string $key, array $item): void
+    private function columns(string $key, mixed $value): ?array
     {
         if ($this->storesNothing) {
-            return;
+            return null;
         }
 
-        $this->items->put($key, $item);
+        $columns = ['kind' => self::NUMBER, 'number' => 0, 'value' => '', 'version' => random_int(1, PHP_INT_MAX), 'used' => hrtime(true)];
 
-        // An empty store has nothing to invalidate, so this is the first moment listening matters.
-        $this->channel?->listen();
+        if (is_int($value)) {
+            $columns['number'] = $value;
+
+            return $columns;
+        }
+
+        $columns['kind'] = self::SERIALIZED;
+        $columns['value'] = serialize($value);
+
+        // After serialize(), which is what fills in a lazy object.
+        if ((is_object($value) || is_array($value)) && self::holdsRefused($value)) {
+            return null;
+        }
+
+        if (strlen($columns['value']) > $this->maxBytes) {
+            if (! $this->sizeReported) {
+                $this->sizeReported = true;
+                error_log("[async] a value of ".strlen($columns['value'])." bytes for the key '{$key}' was not cached: the store "
+                    ."takes {$this->maxBytes}, see 'max_bytes'. Further ones are not reported");
+            }
+
+            return null;
+        }
+
+        return $columns;
     }
 
-    private function expiration(int $seconds): float|int
+    /**
+     * @return array<string, int|string>
+     */
+    private static function noValue(): array
     {
-        return $seconds > 0 ? $this->now() + $seconds : 0;
+        return ['kind' => self::FORGOTTEN, 'number' => 0, 'value' => '', 'version' => 0];
+    }
+
+    /**
+     * @param  array<string, int|string>  $columns
+     */
+    private function write(string $row, array $columns, int $seconds): bool
+    {
+        for ($attempt = 0; $attempt < self::ATTEMPTS; $attempt++) {
+            if ($this->items->set($row, $columns, max(0, $seconds))) {
+                return true;
+            }
+
+            $this->makeRoom();
+        }
+
+        return false;
+    }
+
+    /**
+     * @param  array<string, int|string>  $columns
+     */
+    private function addRow(string $row, array $columns, int $seconds): bool
+    {
+        for ($attempt = 0; $attempt < self::ATTEMPTS; $attempt++) {
+            if ($this->items->add($row, $columns, max(0, $seconds))) {
+                return true;
+            }
+
+            $kind = $this->items->get($row, 'kind');
+
+            if ($kind === false) {
+                $this->makeRoom();
+            } elseif ($kind !== self::FORGOTTEN) {
+                return false;
+            } elseif ($this->items->cmpset($row, ['kind' => self::FORGOTTEN], $columns)) {
+                $this->items->expire($row, max(0, $seconds));
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Give up the item used longest ago among the next few of the table. Their order has nothing to
+     * do with their age, so that is one of the oldest, and nobody has to keep all of them sorted.
+     */
+    private function makeRoom(): void
+    {
+        $oldest = null;
+        $row = '';
+
+        for ($seen = 0; $seen < self::EVICTION_SAMPLE; $seen++) {
+            // The place of these methods is this worker's own and is kept from one call to the next.
+            $this->items->next();
+
+            if (! $this->items->valid()) {
+                $this->items->rewind();
+
+                if (! $this->items->valid()) {
+                    return;
+                }
+            }
+
+            $item = $this->items->current();
+
+            if ($oldest === null || $item['used'] < $oldest['used']) {
+                $oldest = $item;
+                $row = $this->items->key();
+            }
+        }
+
+        // Unless it was used or written meanwhile.
+        if ($this->items->cmpdel($row, ['used' => $oldest['used'], 'version' => $oldest['version'], 'forgotten' => $oldest['forgotten']])
+            && $oldest['forgotten'] !== 0) {
+            $this->markAllForgotten($oldest['forgotten']);
+        }
+    }
+
+    private function holds(string $row): bool
+    {
+        $kind = $this->items->get($row, 'kind');
+
+        return $kind !== false && $kind !== self::FORGOTTEN;
+    }
+
+    private function markUsed(string $row, int $usedAt, ?int $now = null): void
+    {
+        $now ??= hrtime(true);
+
+        if ($now - $usedAt > self::USE_PRECISION) {
+            $this->items->update($row, ['used' => $now]);
+        }
+    }
+
+    private function forgottenSince(string $row, int $time): bool
+    {
+        return $this->items->get($row, 'forgotten') > $time || $this->marks->get('all', 'forgotten') > $time;
+    }
+
+    /** Take every key for forgotten at that time, unless they were later. */
+    private function markAllForgotten(int $time): void
+    {
+        while (! $this->marks->add('all', ['forgotten' => $time])) {
+            $before = $this->marks->get('all', 'forgotten');
+
+            if ($before >= $time || $this->marks->cmpset('all', ['forgotten' => $before], ['forgotten' => $time])) {
+                return;
+            }
+        }
     }
 
     /**
@@ -440,13 +591,21 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
         return false;
     }
 
-    private function recordMiss(string $key): void
+    /** @return null */
+    private function missed(string $row, int $now): mixed
     {
-        $this->misses(create: true)?->put($key, $this->invalidations->now());
+        $this->recordMiss($row, $now);
+
+        return null;
+    }
+
+    private function recordMiss(string $row, int $now): void
+    {
+        $this->misses(create: true)?->put($row, $now);
     }
 
     /**
-     * The keys the calling coroutine looked up and did not find, each with the clock at that moment.
+     * The keys the calling coroutine looked up and did not find, each with the time of that.
      *
      * @return BoundedMap<int>|null
      */
@@ -464,25 +623,5 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
         }
 
         return $misses;
-    }
-
-    private function sweepLocks(): void
-    {
-        if (count($this->locks) < $this->lockSweepAt) {
-            return;
-        }
-
-        $this->locks = array_filter(
-            $this->locks,
-            static fn (array $lock): bool => $lock['expiresAt'] === null || $lock['expiresAt']->isFuture(),
-        );
-
-        $this->lockSweepAt = max(self::LOCK_SWEEP_MINIMUM, 2 * count($this->locks));
-    }
-
-    private function now(): float
-    {
-        // Carbon's clock costs more than the rest of a read, and only a test can have set it.
-        return Carbon::hasTestNow() ? Carbon::now()->getPreciseTimestamp(3) / 1000 : microtime(true);
     }
 }

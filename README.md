@@ -550,6 +550,45 @@ SESSION_DRIVER=redis
 REDIS_HOST=127.0.0.1
 ```
 
+---
+
+## Cache shared by a worker
+
+The `local` driver keeps values in the worker's memory, shared by every request the worker serves — the place of Octane's Swoole table. The `array` driver is the opposite: its values belong to one request. A store is a few lines in `config/cache.php`:
+
+```php
+'stores' => [
+    'local' => [
+        'driver'    => 'local',
+        'max_items' => 10000, // the least recently used item goes when the store is full
+
+        // Optional: forget() and flush() reach every other worker, container and CLI process.
+        'pubsub'     => env('LOCAL_CACHE_PUBSUB', false),
+        'connection' => 'default', // of database.redis, phpredis and not a cluster
+    ],
+],
+```
+
+Code that calls `Cache::store('octane')` needs no change: give the `octane` store `'driver' => 'local'`. A write to a full store succeeds, so the `try`/`catch` around Octane's table can go. `Octane::table()` and `Cache::interval()` have no counterpart.
+
+| Key | Default | |
+|---|---|---|
+| `max_items` | `10000` | Counts items, not bytes. An item costs about 0.5 KB besides its value, in each worker. |
+| `serialize` | `true` | A value that holds an object, or a PHP reference, is kept as a serialized copy, so no request changes what another reads. Strings, numbers and arrays of them are kept as they are. With `false` every request gets the same object: faster, and safe only for objects nobody changes. |
+| `pubsub` | `false` | Send and receive invalidations over Redis. Without it the store never touches Redis. |
+| `connection` | `'default'` | Its host, TLS, credentials and prefix are used as they are. An ACL has to grant `+subscribe`, `+publish` and both `<prefix><channel>` and `<prefix><channel>:*`. |
+| `channel` | `'spawn:cache:<store name>'` | Stores with the same channel invalidate each other. |
+
+What to expect of it:
+
+- **A write stays in its worker.** Every worker fills its own copy, so after changing the source call `forget()`, not `put()`. For the same reason counters, `add()` and locks hold within one worker: rate limiting and locks for the whole application belong in Redis.
+- **A value read before an invalidation is not stored after it.** `remember()` that missed, read the database and was overtaken by a `forget()` returns its value and leaves the store empty; a `put()` in that position returns `false`. A refresh that follows a hit, as in `flexible()`, is not covered.
+- **Redis may go away.** The store works on; `forget()` does not throw. Other workers keep what they have until Redis is back, and then empty their store, because Pub/Sub does not keep messages. How stale a value may get meanwhile is up to its TTL. The same flush happens when a worker first starts to listen, a moment after its first write.
+- **Artisan and queue workers** send invalidations and do not receive them. With `pubsub` on, a queue worker therefore starts each job with an empty store.
+- Tags are not supported, as with Octane's store.
+
+---
+
 ## Eloquent relations
 
 Eloquent decides whether a relation adds its own `where foreign_key = ?` through

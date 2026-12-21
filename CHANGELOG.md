@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- `local` cache driver: a store in the worker's memory shared by all its requests, in place of Octane's Swoole table ([#55](https://github.com/YanGusik/laravel-spawn/issues/55)). It holds up to `max_items` items and evicts the least recently used one, so a write to a full store succeeds. Values with objects are kept as serialized copies unless `serialize` is off. A value read before a `forget()` or `flush()` is not stored after it. With `pubsub` on, `forget()` and `flush()` reach the other workers, containers and CLI processes over Redis Pub/Sub, and a worker that lost its subscription empties the store once it is back. See "Cache shared by a worker" in the README.
+
 ### Fixed
 - With `async.server.https` on and TrustProxies trusting an `X-Forwarded-Proto: http`, `$request->isSecure()` was false while `URL::forceScheme('https')` built `https://` links, so `URL::hasValidSignature()` rejected signed URLs the application itself generated ([#110](https://github.com/YanGusik/laravel-spawn/issues/110), item 7). Request conversion now aligns a forwarded protocol with the forced HTTPS scheme, so the request, URL generator and signature check agree.
 - A server-rendered `500` for a response that failed before its first byte kept the failed response's headers: a `StreamedResponse` failing before body output could send the download's `Content-Disposition` and middleware headers on the error ([#110](https://github.com/YanGusik/laravel-spawn/issues/110), item 8). The fallback calls `resetHeaders()` first. `ServerMetrics::render()` no longer doubles `worker_` for counters such as `worker_wire_dropped_total`, and types the monotonic sum/sample counters (`sojourn_sum_ns`, `service_sum_ns`, `sojourn_samples`, `paused_total_ns`, `tls_handshake_ns_sum`, `tls_handshake_ns_count`) as Prometheus counters instead of gauges.

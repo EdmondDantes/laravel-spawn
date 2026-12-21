@@ -339,3 +339,18 @@ $router->get('/framing/pop-all-late', fn () => response()->stream(function () {
         ob_end_flush();
     }
 }, 200, ['Content-Type' => 'text/plain']));
+
+// ── Local cache probes (LocalCacheE2ETest) ──
+
+// This file is loaded once per worker, so the id names the worker that answered.
+$workerId = bin2hex(random_bytes(4));
+
+$router->get('/local-cache/remember', fn (Illuminate\Http\Request $request) => response()->json([
+    'worker' => $workerId,
+    'value' => cache()->store('local')->rememberForever('probe', fn () => $request->query('fill')),
+]));
+
+$router->get('/local-cache/forget', fn () => response()->json([
+    'worker' => $workerId,
+    'forgotten' => cache()->store('local')->forget('probe'),
+]));

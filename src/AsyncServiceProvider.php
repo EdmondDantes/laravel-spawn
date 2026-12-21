@@ -257,34 +257,44 @@ class AsyncServiceProvider extends ServiceProvider
     }
 
     /**
-     * Give the array cache driver per-request storage. CacheManager is a singleton and
-     * its array store keeps values in one process-wide array otherwise. An application's
-     * own array driver is left as it is.
+     * Add the `local` cache driver, shared by the worker's requests, and give the `array` one
+     * per-request storage: CacheManager is a singleton, and its array store keeps values in one
+     * process-wide array otherwise.
      */
     private function registerCacheAdapter(): void
     {
+        $this->extendCache('local', function ($app, array $config) {
+            return $this->repository(\Spawn\Laravel\Cache\LocalStoreFactory::make($app, $config, $this->getSerializableClasses($config)), $config);
+        });
+
         if (! $this->app instanceof \Spawn\Laravel\Foundation\AsyncApplication) {
             return;
         }
 
-        $adapt = function ($manager): void {
-            if (! $manager instanceof \Illuminate\Cache\CacheManager) {
-                return;
-            }
+        $this->extendCache('array', function ($app, array $config) {
+            return $this->repository(
+                new \Spawn\Laravel\Cache\AsyncArrayStore(
+                    $config['serialize'] ?? false,
+                    $this->getSerializableClasses($config),
+                ),
+                $config,
+            );
+        });
+    }
 
-            if ((fn (): bool => isset($this->customCreators['array']))->call($manager)) {
-                return;
+    /**
+     * Add a cache driver, unless the application has one of that name.
+     *
+     * @param  \Closure  $creator  runs as a method of the CacheManager
+     * @param-closure-this  \Illuminate\Cache\CacheManager  $creator
+     */
+    private function extendCache(string $driver, \Closure $creator): void
+    {
+        $adapt = static function ($manager) use ($driver, $creator): void {
+            if ($manager instanceof \Illuminate\Cache\CacheManager
+                && ! (fn (): bool => isset($this->customCreators[$driver]))->call($manager)) {
+                $manager->extend($driver, $creator);
             }
-
-            $manager->extend('array', function ($app, array $config) {
-                return $this->repository(
-                    new \Spawn\Laravel\Cache\AsyncArrayStore(
-                        $config['serialize'] ?? false,
-                        $this->getSerializableClasses($config),
-                    ),
-                    $config,
-                );
-            });
         };
 
         $this->app->afterResolving('cache', $adapt);

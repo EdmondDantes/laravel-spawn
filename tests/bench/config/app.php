@@ -14,6 +14,8 @@ return [
         Illuminate\View\ViewServiceProvider::class,
         Illuminate\Filesystem\FilesystemServiceProvider::class,
         Illuminate\Cache\CacheServiceProvider::class,
+        Illuminate\Redis\RedisServiceProvider::class,
+        Illuminate\Foundation\Providers\ArtisanServiceProvider::class,
         Illuminate\Log\LogServiceProvider::class,
         Illuminate\Translation\TranslationServiceProvider::class,
         Illuminate\Routing\RoutingServiceProvider::class,

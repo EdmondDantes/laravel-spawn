@@ -334,7 +334,8 @@ visibly; where none is named, nothing will notice the change but a reader.
    lasts; the flush comes when the subscription is back. A link that died without a reset is noticed
    after at most a minute. The guard against storing a value read before an invalidation starts from
    a `get()` that missed: a value recomputed after a hit, as `Cache::flexible()` does in the
-   background, is stored even when a `forget()` overtook it. Neither is pinned by a test.
+   background, is stored even when a `forget()` overtook it. It also remembers the latest 1000 misses of a
+   coroutine and no more. None of these is pinned by a test.
 
 ---
 

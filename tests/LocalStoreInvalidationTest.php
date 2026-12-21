@@ -375,6 +375,9 @@ class LocalStoreInvalidationTest extends AsyncTestCase
         $app->make('events')->dispatch(new JobProcessing('sync', $this->createStub(\Illuminate\Contracts\Queue\Job::class)));
         $this->assertNull($cache->get('k'), 'a job read what an earlier one had left');
 
+        $app->make('events')->dispatch(new JobProcessing('sync', $this->createStub(\Illuminate\Contracts\Queue\Job::class)));
+        $this->assertTrue($cache->put('k', 'cli', 60), 'a job could not store what an earlier one had missed');
+
         $cache->forget('k');
         $this->waitFor(fn () => $worker->get('k') === null, 'the message did not arrive');
     }
@@ -489,5 +492,20 @@ class LocalStoreInvalidationTest extends AsyncTestCase
             unset($a);
             $this->observer->rawCommand('ACL', 'DELUSER', $user);
         }
+    }
+
+    /** PHP waits 60 seconds for a host that does not answer, and the request with it. */
+    public function test_the_wait_for_redis_is_limited_unless_the_connection_says_otherwise(): void
+    {
+        $limits = static fn (array $connection): array => (fn () => array_intersect_key(
+            $this->config['default'],
+            ['timeout' => 1, 'read_timeout' => 1],
+        ))->call(
+            (new \ReflectionMethod(\Spawn\Laravel\Cache\LocalStoreFactory::class, 'withTimeouts'))
+                ->invoke(null, new RedisManager(new AsyncApplication(sys_get_temp_dir()), 'phpredis', ['default' => $connection]), 'default'),
+        );
+
+        $this->assertSame(['timeout' => 3.0, 'read_timeout' => 3.0], $limits(['host' => 'h']));
+        $this->assertSame(['timeout' => 0.5, 'read_timeout' => 3.0], $limits(['host' => 'h', 'timeout' => 0.5]));
     }
 }

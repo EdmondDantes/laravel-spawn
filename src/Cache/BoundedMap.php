@@ -18,8 +18,18 @@ final class BoundedMap
     /** How many unused numbers in a row are stepped over before the next used one is searched for. */
     private const LONGEST_WALK = 64;
 
-    /** @var array<array-key, T> */
-    private array $values = [];
+    /**
+     * The values of every map, by the map's id. In a static property on purpose: the garbage
+     * collector does not look into those, and it would otherwise walk every object of the cache
+     * each time a request touched the map.
+     *
+     * @var array<int, array<array-key, mixed>>
+     */
+    private static array $values = [];
+
+    private static int $nextId = 0;
+
+    private readonly int $id;
 
     /** @var array<array-key, int>  the number of each key's last use */
     private array $usedAt = [];
@@ -34,6 +44,17 @@ final class BoundedMap
 
     public function __construct(private readonly int $limit)
     {
+        $this->id = self::$nextId++;
+        self::$values[$this->id] = [];
+    }
+
+    public function __destruct()
+    {
+        unset(self::$values[$this->id]);
+    }
+
+    private function __clone()
+    {
     }
 
     /**
@@ -43,7 +64,7 @@ final class BoundedMap
      */
     public function peek(string $key): mixed
     {
-        return $this->values[$key] ?? null;
+        return self::$values[$this->id][$key] ?? null;
     }
 
     /** Make an entry the last to be given up. */
@@ -61,15 +82,17 @@ final class BoundedMap
     public function put(string $key, mixed $value): mixed
     {
         if (isset($this->usedAt[$key])) {
-            $this->values[$key] = $value;
+            // Kept until the map is whole again: a destructor may use the map.
+            $replaced = self::$values[$this->id][$key];
+            self::$values[$this->id][$key] = $value;
             $this->markUsed($key);
 
             return null;
         }
 
-        $evicted = count($this->values) >= $this->limit ? $this->removeOldest() : null;
+        $evicted = count($this->usedAt) >= $this->limit ? $this->removeOldest() : null;
 
-        $this->values[$key] = $value;
+        self::$values[$this->id][$key] = $value;
         $this->keys[$this->next] = $key;
         $this->usedAt[$key] = $this->next++;
 
@@ -81,10 +104,10 @@ final class BoundedMap
      */
     public function remove(string $key): mixed
     {
-        $value = $this->values[$key] ?? null;
+        $value = self::$values[$this->id][$key] ?? null;
 
         if ($value !== null) {
-            unset($this->keys[$this->usedAt[$key]], $this->usedAt[$key], $this->values[$key]);
+            unset($this->keys[$this->usedAt[$key]], $this->usedAt[$key], self::$values[$this->id][$key]);
         }
 
         return $value;
@@ -92,7 +115,8 @@ final class BoundedMap
 
     public function clear(): void
     {
-        $this->values = $this->usedAt = $this->keys = [];
+        $removed = self::$values[$this->id];
+        self::$values[$this->id] = $this->usedAt = $this->keys = [];
         $this->oldest = $this->next;
     }
 

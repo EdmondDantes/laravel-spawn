@@ -560,24 +560,28 @@ The `local` driver keeps values in the worker's memory, shared by every request 
 'stores' => [
     'local' => [
         'driver'    => 'local',
-        'max_items' => 10000, // the least recently used item goes when the store is full
+        'max_items' => 1000, // the least recently used item goes when the store is full
 
-        // Optional: forget() and flush() reach every other worker, container and CLI process.
+        // Optional: forget() and flush() reach every other worker and container, from CLI processes too.
         'pubsub'     => env('LOCAL_CACHE_PUBSUB', false),
         'connection' => 'default', // of database.redis, phpredis and not a cluster
     ],
 ],
 ```
 
-Code that calls `Cache::store('octane')` needs no change: give the `octane` store `'driver' => 'local'`. A write to a full store succeeds, so the `try`/`catch` around Octane's table can go. `Octane::table()` and `Cache::interval()` have no counterpart.
+To move from Octane, give the `octane` store `'driver' => 'local'` and `max_items` in place of `octane.cache.rows`. Code that uses `remember()` and `get()` stays as it is, and the `try`/`catch` around a full table can go. One thing differs: Octane's table is one memory for all workers of a server, and this store is one per worker. So a value that other workers must stop using takes a `forget()` with `pubsub` on, rather than a `put()`, and a counter or an `add()` for the whole server belongs in Redis. `Octane::table()` and `Cache::interval()` have no counterpart.
 
 | Key | Default | |
 |---|---|---|
-| `max_items` | `10000` | Counts items, not bytes. An item costs about 0.5 KB besides its value, in each worker. |
-| `serialize` | `true` | A value that holds an object, or a PHP reference, is kept as a serialized copy, so no request changes what another reads. Strings, numbers and arrays of them are kept as they are. With `false` every request gets the same object: faster, and safe only for objects nobody changes. |
+| `max_items` | `1000` | Counts items, not bytes, so size it by the memory of a worker: an Eloquent model takes about 13 KB, a collection of 50 about 600 KB, in each worker. `0` switches the cache off. |
+| `serialize` | `true` | A request gets copies of the objects in a value, so it cannot change what another reads. Strings, numbers and arrays of them are kept as they are and cost nothing to copy; see below for objects. With `false` every request gets the same object: safe only for objects nobody changes. |
 | `pubsub` | `false` | Send and receive invalidations over Redis. Without it the store never touches Redis. |
-| `connection` | `'default'` | Its host, TLS, credentials and prefix are used as they are. An ACL has to grant `+subscribe`, `+publish` and both `<prefix><channel>` and `<prefix><channel>:*`. |
+| `connection` | `'default'` | Its host, TLS, credentials and prefix are used as they are; `timeout` and `read_timeout` are 3 seconds where it sets none. An ACL has to grant `+select`, `+subscribe`, `+publish` and both `<prefix><channel>` and `<prefix><channel>:*`. |
 | `channel` | `'spawn:cache:<store name>'` | Stores with the same channel invalidate each other. |
+
+Octane serializes every value, a number too, and unserializes it on each read. This store does that once, when the value is written, and clones it for each reader. A read of a collection of 50 Eloquent models takes 28 µs instead of 220 with 20 of them in the store, and 97 instead of 239 with 1000 (PHP 8.6 with JIT, in a coroutine, garbage collection included, 2026-12-21). It costs memory, six times that of the serialized string for the 50 models, and a slower write.
+
+A value goes through `unserialize()` on each read, as in Octane, when clones would not be the same: a class with a `__clone()`, `__wakeup()` or `__unserialize()` of its own (an event with `SerializesModels`, for one), PHP references, a `readonly` or hooked property that holds an object, and PHP's own classes other than `stdClass` and the date ones. With `Model::automaticallyEagerLoadRelationships()` on, that is every Eloquent model. An Eloquent trait whose `initialize…()` reads the current request does so once, for the write.
 
 What to expect of it:
 

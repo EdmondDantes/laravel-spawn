@@ -264,7 +264,9 @@ class AsyncServiceProvider extends ServiceProvider
     private function registerCacheAdapter(): void
     {
         $this->extendCache('local', function ($app, array $config) {
-            return $this->repository(\Spawn\Laravel\Cache\LocalStoreFactory::make($app, $config, $this->getSerializableClasses($config)), $config);
+            // cache.serializable_classes guards against payloads others wrote. These never leave the
+            // process, and the store takes no object that another one refused to build.
+            return $this->repository(\Spawn\Laravel\Cache\LocalStoreFactory::make($app, $config), $config);
         });
 
         if (! $this->app instanceof \Spawn\Laravel\Foundation\AsyncApplication) {

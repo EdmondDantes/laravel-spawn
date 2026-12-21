@@ -31,8 +31,13 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 {
     use RetrievesMultipleKeys;
 
-    /** How many missed keys one coroutine is remembered by, so that a long-lived one cannot collect them. */
+    /** How many missed keys one coroutine is remembered by, so that a long-lived one cannot collect them. Older ones are unguarded. */
     private const MISSES_PER_COROUTINE = 1000;
+
+    /** How an item's value is kept: as it is, as a template of copies, or serialized. */
+    private const AS_IS = 0;
+    private const TEMPLATE = 1;
+    private const SERIALIZED = 2;
 
     /** Below this many locks the expired ones are not worth looking for. */
     private const LOCK_SWEEP_MINIMUM = 1000;
@@ -48,35 +53,32 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 
     private int $lockSweepAt = self::LOCK_SWEEP_MINIMUM;
 
-    /** @var BoundedMap<array{value: mixed, serialized: bool, expiresAt: float|int}> */
+    /** @var BoundedMap<array{value: mixed, kept: int, expiresAt: float|int}> */
     private readonly BoundedMap $items;
 
-    /** Counts invalidations, so that a value read before one is told from a value read after it. */
-    private int $clock = 0;
+    private readonly InvalidationLog $invalidations;
 
-    /** @var BoundedMap<int>  the clock of each key's last invalidation */
-    private readonly BoundedMap $invalidatedAt;
+    /** With no room for a single item the cache is switched off. */
+    private readonly bool $storesNothing;
 
-    /** The clock of the last flush, or of the newest record `$invalidatedAt` gave up. */
-    private int $invalidatedFloor = 0;
+    private bool $ownsChannel = true;
 
     private readonly string $missesKey;
 
     private readonly bool $tracksMisses;
 
     /**
-     * @param  bool  $serializesObjects  keep a value that holds an object as a serialized copy, so that
-     *                                   no request changes what another one reads
-     * @param  array|bool|null  $serializableClasses  the classes unserialize() may build, null for any
+     * @param  bool  $copiesObjects  give each reader copies of the objects in a value, so that no request
+     *                               changes what another one reads
      */
     public function __construct(
-        int $maxItems = 10000,
-        private readonly bool $serializesObjects = true,
-        private readonly array|bool|null $serializableClasses = null,
+        int $maxItems = 1000,
+        private readonly bool $copiesObjects = true,
         private readonly ?InvalidationChannel $channel = null,
     ) {
+        $this->storesNothing = $maxItems < 1;
         $this->items = new BoundedMap(max(1, $maxItems));
-        $this->invalidatedAt = new BoundedMap(max(1, $maxItems));
+        $this->invalidations = new InvalidationLog(max(1, $maxItems));
         $this->missesKey = 'spawn.cache.local.misses.'.(++self::$nextId);
         $this->tracksMisses = function_exists('Async\coroutine_context');
 
@@ -90,7 +92,15 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 
     public function __destruct()
     {
-        $this->channel?->stop();
+        if ($this->ownsChannel) {
+            $this->channel?->stop();
+        }
+    }
+
+    /** Laravel clones the repository of a cache-based session. The clone shares its items and invalidations, and has locks of its own. */
+    public function __clone()
+    {
+        $this->ownsChannel = false;
     }
 
     public function get($key)
@@ -98,32 +108,47 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
         $item = $this->live($key);
 
         if ($item === null) {
-            $this->misses(create: true)?->put($key, $this->clock);
+            $this->recordMiss($key);
 
             return null;
         }
 
         $this->items->markUsed($key);
 
+        // remember() makes the value anew for a null that was stored, as for none.
+        if ($item['value'] === null) {
+            $this->recordMiss($key);
+        }
+
         // For a store filled at boot, before the worker could listen.
         $this->channel?->listen();
 
         // Last: a class's own __unserialize() may suspend.
-        return $item['serialized'] ? $this->unserialize($item['value']) : $item['value'];
+        return $this->read($item);
     }
 
     /**
      * Store an item, unless this coroutine missed the key and the key was invalidated since:
      * the value was then read from a source that has changed, and storing it would undo the
-     * invalidation. False says the value was not stored.
+     * invalidation. A value with an object that another store refused to build is not stored either.
+     * False says the value was not stored.
      */
     public function put($key, $value, $seconds)
     {
+        if ($this->storesNothing) {
+            return false;
+        }
+
         // First: a class's own __serialize() may suspend, and the key be invalidated meanwhile.
         $item = $this->item($value, $this->expiration($seconds));
+
+        if ($item === null) {
+            return false;
+        }
+
         $missedAt = $this->misses()?->remove($key);
 
-        if ($missedAt !== null && $missedAt < ($this->invalidatedAt->peek($key) ?? $this->invalidatedFloor)) {
+        if ($missedAt !== null && $this->invalidations->isSince($key, $missedAt)) {
             return false;
         }
 
@@ -138,9 +163,13 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
      */
     public function add(string $key, mixed $value, int $seconds): bool
     {
+        if ($this->storesNothing) {
+            return false;
+        }
+
         $item = $this->item($value, $this->expiration($seconds));
 
-        if ($this->live($key) !== null) {
+        if ($item === null || $this->live($key) !== null) {
             return false;
         }
 
@@ -161,8 +190,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
             return $value;
         }
 
-        $current = $item['serialized'] ? $this->unserialize($item['value']) : $item['value'];
-        $incremented = ((int) $current) + $value;
+        $incremented = ((int) $this->read($item)) + $value;
 
         $this->write($key, $this->item($incremented, $item['expiresAt']));
 
@@ -207,7 +235,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 
         // What this coroutine stores next was made after its own forget(), but the message below
         // suspends, and somebody else's forget() may arrive before that.
-        $this->misses(create: true)?->put($key, $this->clock);
+        $this->recordMiss($key);
 
         return $this->channel === null ? $existed : $this->channel->publishForget($key);
     }
@@ -259,29 +287,25 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
     {
         if ($this->channel !== null && ! $this->channel->isListening()) {
             $this->dropAll();
+            // A queue worker runs every job in one coroutine: what one missed is not the next one's.
+            $this->misses()?->clear();
         }
     }
 
     private function drop(string $key): void
     {
         $this->items->remove($key);
-
-        $forgotten = $this->invalidatedAt->put($key, ++$this->clock);
-
-        if ($forgotten !== null) {
-            $this->invalidatedFloor = $forgotten;
-        }
+        $this->invalidations->record($key);
     }
 
     private function dropAll(): void
     {
         $this->items->clear();
-        $this->invalidatedAt->clear();
-        $this->invalidatedFloor = ++$this->clock;
+        $this->invalidations->recordAll();
     }
 
     /**
-     * @return array{value: mixed, serialized: bool, expiresAt: float|int}|null
+     * @return array{value: mixed, kept: int, expiresAt: float|int}|null
      */
     private function live(string $key): ?array
     {
@@ -297,24 +321,50 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
     }
 
     /**
-     * @return array{value: mixed, serialized: bool, expiresAt: float|int}
+     * @return array{value: mixed, kept: int, expiresAt: float|int}|null  null for a value not to be stored
      */
-    private function item(mixed $value, float|int $expiresAt): array
+    private function item(mixed $value, float|int $expiresAt): ?array
     {
-        $serialized = $this->serializesObjects && self::isShared($value);
+        $kept = self::AS_IS;
 
-        return [
-            'value' => $serialized ? serialize($value) : $value,
-            'serialized' => $serialized,
-            'expiresAt' => $expiresAt,
-        ];
+        if ($this->copiesObjects && self::isShared($value)) {
+            $serialized = serialize($value);
+
+            // Not before: serialize() is what fills in a lazy object.
+            if (self::holdsRefused($value)) {
+                return null;
+            }
+
+            $value = $serialized;
+            $template = ObjectTemplate::ofSerialized($value);
+            $value = $template ?? $value;
+            $kept = $template === null ? self::SERIALIZED : self::TEMPLATE;
+        }
+
+        return ['value' => $value, 'kept' => $kept, 'expiresAt' => $expiresAt];
     }
 
     /**
-     * @param  array{value: mixed, serialized: bool, expiresAt: float|int}  $item
+     * @param  array{value: mixed, kept: int, expiresAt: float|int}  $item
+     */
+    private function read(array $item): mixed
+    {
+        return match ($item['kept']) {
+            self::AS_IS => $item['value'],
+            self::TEMPLATE => $item['value']->copy(),
+            self::SERIALIZED => unserialize($item['value']),
+        };
+    }
+
+    /**
+     * @param  array{value: mixed, kept: int, expiresAt: float|int}  $item
      */
     private function write(string $key, array $item): void
     {
+        if ($this->storesNothing) {
+            return;
+        }
+
         $this->items->put($key, $item);
 
         // An empty store has nothing to invalidate, so this is the first moment listening matters.
@@ -347,11 +397,52 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
         return false;
     }
 
-    private function unserialize(string $value): mixed
+    /**
+     * Whether the value holds an object another store refused to build, as cache.serializable_classes
+     * has it do: serialize() writes the name of its class, and unserialize() here would build it.
+     *
+     * @param  array<int, true>  $seen
+     */
+    private static function holdsRefused(mixed $value, array &$seen = []): bool
     {
-        return $this->serializableClasses === null
-            ? unserialize($value)
-            : unserialize($value, ['allowed_classes' => $this->serializableClasses]);
+        if (is_object($value)) {
+            if ($value instanceof \__PHP_Incomplete_Class) {
+                return true;
+            }
+
+            if ($value instanceof \UnitEnum || isset($seen[spl_object_id($value)])) {
+                return false;
+            }
+
+            $seen[spl_object_id($value)] = true;
+            $properties = get_mangled_object_vars($value);
+
+            // PHP's containers keep their elements where only PHP's own __serialize() shows them.
+            if ($value instanceof \Traversable) {
+                for ($class = new \ReflectionClass($value); $class && ! $class->isInternal(); $class = $class->getParentClass());
+
+                if ($class && $class->hasMethod('__serialize')) {
+                    $properties = [$properties, $class->getMethod('__serialize')->invoke($value)];
+                }
+            }
+
+            $value = $properties;
+        }
+
+        if (is_array($value)) {
+            foreach ($value as $element) {
+                if ((is_object($element) || is_array($element)) && self::holdsRefused($element, $seen)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private function recordMiss(string $key): void
+    {
+        $this->misses(create: true)?->put($key, $this->invalidations->now());
     }
 
     /**
@@ -391,6 +482,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 
     private function now(): float
     {
-        return Carbon::now()->getPreciseTimestamp(3) / 1000;
+        // Carbon's clock costs more than the rest of a read, and only a test can have set it.
+        return Carbon::hasTestNow() ? Carbon::now()->getPreciseTimestamp(3) / 1000 : microtime(true);
     }
 }

@@ -439,4 +439,150 @@ class LocalStoreTest extends AsyncTestCase
 
         $this->assertSame([true, 1, false, true], $results['request']);
     }
+
+    public function test_no_room_switches_the_cache_off(): void
+    {
+        $store = new LocalStore(maxItems: 0);
+
+        $this->assertFalse($store->put('k', 1, 60));
+        $this->assertFalse($store->add('k', 1, 60));
+        $this->assertSame(1, $store->increment('k'));
+        $this->assertNull($store->get('k'));
+    }
+
+    public function test_values_that_look_like_a_miss_are_kept(): void
+    {
+        $store = new LocalStore();
+
+        foreach ([false, 0, '', []] as $value) {
+            $store->put('k', $value, 60);
+            $this->assertSame($value, $store->get('k'));
+        }
+    }
+
+    /** Laravel's own setting, false in a new application, is about payloads somebody else may have written. */
+    public function test_objects_survive_the_setting_for_foreign_payloads(): void
+    {
+        $app = $this->appWithStores(['local' => ['driver' => 'local']], beforeBoot: static function ($app): void {
+            $app->make('config')->set('cache.serializable_classes', false);
+        });
+        $cache = $app->make('cache')->store('local');
+
+        $cache->put('k', (object) ['a' => 1], 60);
+
+        $this->assertSame(1, $cache->get('k')->a);
+    }
+
+    /** remember() takes a stored null for none and reads the source again. */
+    public function test_a_stored_null_does_not_let_a_stale_value_in(): void
+    {
+        $store = new LocalStore();
+        $store->put('k', null, 60);
+
+        $results = $this->runParallel([
+            'fills' => function () use ($store) {
+                $store->get('k');
+                delay(20);
+
+                return $store->put('k', 'old', 60);
+            },
+            'updates' => function () use ($store) {
+                delay(5);
+                $store->forget('k');
+            },
+        ]);
+
+        $this->assertFalse($results['fills']);
+    }
+
+    public function test_a_cloned_repository_is_the_same_cache(): void
+    {
+        $app = $this->appWithStores(['local' => ['driver' => 'local']]);
+        $cache = $app->make('cache')->store('local');
+        $clone = clone $cache;
+
+        $clone->put('k', 1, 60);
+        $this->assertSame(1, $cache->get('k'));
+
+        $results = $this->runParallel([
+            'fills' => function () use ($cache) {
+                $cache->get('other');
+                delay(20);
+
+                return $cache->put('other', 'old', 60);
+            },
+            'updates' => function () use ($clone) {
+                delay(5);
+                $clone->forget('other');
+            },
+        ]);
+        $this->assertFalse($results['fills'], 'the clone counts its own invalidations');
+    }
+
+    public function test_a_destructor_may_use_the_store(): void
+    {
+        $store = new LocalStore(copiesObjects: false);
+        $store->put('k', new class($store) {
+            public function __construct(private readonly LocalStore $store)
+            {
+            }
+
+            public function __destruct()
+            {
+                $this->store->forget('k');
+            }
+        }, 60);
+
+        $store->put('k', 'next', 60);
+        $store->put('k', 'last', 60);
+
+        $this->assertSame('last', $store->get('k'));
+    }
+
+    /** @return array<string, array{\Closure(object): mixed}> */
+    public static function placesToHide(): array
+    {
+        return [
+            'the value itself' => [static fn (object $refused) => $refused],
+            'an array' => [static fn (object $refused) => ['a' => [$refused]]],
+            'a property' => [static fn (object $refused) => (object) ['a' => $refused]],
+            'a container of PHP' => [static fn (object $refused) => new \ArrayObject([$refused])],
+        ];
+    }
+
+    /** What cache.serializable_classes kept another store from building must not be built here. */
+    #[DataProvider('placesToHide')]
+    public function test_an_object_another_store_refused_is_not_stored(\Closure $hide): void
+    {
+        $refused = unserialize(serialize(new \DateTimeZone('UTC')), ['allowed_classes' => false]);
+        $this->assertInstanceOf(\__PHP_Incomplete_Class::class, $refused);
+        $store = new LocalStore();
+
+        $this->assertFalse($store->put('k', $hide($refused), 60));
+        $this->assertFalse($store->add('k', $hide($refused), 60));
+        $this->assertNull($store->get('k'));
+    }
+
+    /** Each request that misses makes a map of its own. */
+    public function test_a_map_frees_its_values(): void
+    {
+        $value = (object) [];
+        $reference = \WeakReference::create($value);
+        $map = new \Spawn\Laravel\Cache\BoundedMap(1);
+        $map->put('k', $value);
+
+        unset($map, $value);
+
+        $this->assertNull($reference->get());
+    }
+
+    public function test_an_object_that_refers_to_itself_is_stored(): void
+    {
+        $value = (object) ['a' => 1];
+        $value->self = $value;
+        $store = new LocalStore();
+
+        $this->assertTrue($store->put('k', $value, 60));
+        $this->assertSame($store->get('k')->a, $store->get('k')->self->self->a);
+    }
 }

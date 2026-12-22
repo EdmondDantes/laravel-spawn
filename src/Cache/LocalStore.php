@@ -134,7 +134,8 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
         $before = $this->misses()?->remove($row);
 
         if ($columns === null) {
-            $this->items->del($row);
+            // A booting worker leaves alone what the serving ones have.
+            LocalTables::booting() || $this->items->del($row);
 
             return false;
         }

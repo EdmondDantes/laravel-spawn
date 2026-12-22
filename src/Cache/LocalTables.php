@@ -32,7 +32,7 @@ final class LocalTables
     /** @var array<string, Tables>|null  what the server handed to this thread, null outside its workers */
     private static ?array $adopted = null;
 
-    /** Whether this worker still boots, when those before a reload may still serve and store. */
+    /** Whether this worker has had no request yet, when those before a reload may still serve and store. */
     private static bool $booting = false;
 
     /** @var array<string, Tables>  by name and size */
@@ -64,7 +64,10 @@ final class LocalTables
         });
     }
 
-    /** Until it is called the stores of a new worker find nothing: what is there may be of the code before. */
+    /**
+     * Called with each request: the first one comes when all workers before a reload are gone. Until
+     * then the stores of a new worker find nothing, since what is there may be of the code before.
+     */
     public static function booted(): void
     {
         self::$booting = false;

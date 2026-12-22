@@ -130,6 +130,9 @@ class TrueAsyncServer implements ServerInterface
      */
     private function handleHttp(HttpRequest $taRequest, HttpResponse $taResponse, HttpServer $server, bool $telescopeEnabled): void
     {
+        // The workers before a reload are gone when a new one gets a request, not when it has booted.
+        \Spawn\Laravel\Cache\LocalTables::booted();
+
         $taRequest->awaitBody();
 
         $request = $this->convertRequest($taRequest);
@@ -310,7 +313,6 @@ class TrueAsyncServer implements ServerInterface
             }
 
             TrueAsyncServer::initializeApp($app);
-            \Spawn\Laravel\Cache\LocalTables::booted();
         });
 
         return $config;
@@ -792,6 +794,7 @@ class TrueAsyncServer implements ServerInterface
         // The handler still runs after the same bootloader (DB pool, isolation
         // adapters are already active), just without routing/middleware.
         $server->addGrpcHandler(function (HttpRequest $taRequest, HttpResponse $taResponse) use ($handlers): void {
+            \Spawn\Laravel\Cache\LocalTables::booted();
             RawIo::set($taRequest, $taResponse);
 
             $path = $taRequest->getPath();

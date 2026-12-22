@@ -1085,6 +1085,7 @@ class LocalStoreTest extends AsyncTestCase
 
             $this->assertNull($store->get('k'));
             $this->assertSame('new', $repository->remember('other', 60, fn () => 'new'));
+            $this->assertSame('new', $repository->remember('k', 60, fn () => 'new'));
             $this->assertSame(1, $store->increment('n'));
             $this->assertTrue($store->lock('job', 60)->get());
         } finally {

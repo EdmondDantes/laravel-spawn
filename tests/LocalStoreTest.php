@@ -212,6 +212,8 @@ class LocalStoreTest extends AsyncTestCase
 
         for ($i = 0; $i < 500; $i++) {
             $use($store);
+            // As remember() stores. Among items that were all used just now, one of them has to go.
+            $store->get("new-{$i}");
             $store->put("new-{$i}", 1, 60);
         }
 

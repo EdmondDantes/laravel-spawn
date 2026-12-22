@@ -27,8 +27,8 @@ use function Async\coroutine_context;
  *  - number: the value of a NUMBER, so that increment() is one step of the table;
  *  - value: any other value, serialized;
  *  - version: another random number for each value written, by which a worker knows its copy is current.
- * Every change of a row that is there already names the version it replaces, so of two workers one
- * wins and the other looks again.
+ * A value that takes the place of one already there after a look at it names the version it replaces,
+ * so of two workers one wins and the other looks again.
  */
 final class LocalStore implements CanFlushLocks, LockProvider, Store
 {
@@ -143,7 +143,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
         }
 
         return $before === null
-            ? $this->items->set($row, $columns, self::ttl($seconds))
+            ? $this->items->set($row, $columns, self::ttl($seconds)) && $this->startUsed($row)
             : $this->writeUnlessForgotten($row, $columns, self::ttl($seconds), $before);
     }
 
@@ -205,9 +205,15 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
     {
         $row = self::rowKey($key);
 
-        // Naming what may be there leaves out a value that is not to be seen yet.
-        return $this->items->cmpset($row, ['kind' => self::SERIALIZED], [], self::ttl($seconds))
-            || $this->items->cmpset($row, ['kind' => self::NUMBER], [], self::ttl($seconds));
+        do {
+            $kind = $this->items->get($row, 'kind');
+
+            if ($kind === false || $kind === self::UNSEEN) {
+                return false;
+            }
+        } while (! $this->items->cmpset($row, ['kind' => $kind], [], self::ttl($seconds)));
+
+        return true;
     }
 
     public function forget($key)
@@ -431,7 +437,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
         for ($attempt = 0; $attempt < self::ATTEMPTS; $attempt++) {
             if ($this->items->add($row, $columns, $ttl)
                 || $this->items->cmpset($row, ['kind' => self::UNSEEN], $columns, $ttl)) {
-                return true;
+                return $this->startUsed($row);
             }
 
             $kind = $this->items->get($row, 'kind');
@@ -442,6 +448,17 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
         }
 
         return false;
+    }
+
+    /**
+     * The table takes a new row for unused until it is looked at once. A value from remember() is, as it
+     * is written in two steps; a flag, a token or a counter would be given up before all of those.
+     */
+    private function startUsed(string $row): bool
+    {
+        $this->items->exists($row);
+
+        return true;
     }
 
     /** A number that every forget() of the key or of all keys changes, but for those of the calling coroutine. */

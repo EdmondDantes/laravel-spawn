@@ -135,7 +135,9 @@ class LocalStoreTest extends AsyncTestCase
             $this->assertTrue($cache->put($key, $key, 60));
         }
 
-        $this->assertSame([null, 'b', 'c'], [$cache->get('a'), $cache->get('b'), $cache->get('c')]);
+        // Which of the first two goes is the table's choice, as neither was used.
+        $this->assertCount(2, array_filter($cache->many(['a', 'b', 'c'])));
+        $this->assertSame('c', $cache->get('c'));
     }
 
     public function test_an_applications_own_local_driver_is_kept(): void
@@ -200,24 +202,38 @@ class LocalStoreTest extends AsyncTestCase
         ];
     }
 
-    /** With no more items than are looked at for one to give up, it is exactly the one used longest ago. */
+    /** Whatever counts as use keeps an item while others come and go; one that nobody asks for goes. */
     #[DataProvider('uses')]
-    public function test_the_least_recently_used_item_is_evicted(\Closure $use): void
+    public function test_an_item_in_use_stays_and_an_idle_one_goes(\Closure $use): void
     {
-        $store = self::store(maxItems: 3);
+        $store = self::store(maxItems: 100);
         $store->put('old', 1, 60);
-        $store->put('text', 'text', 60);
-        $store->get('text');
         $store->put('idle', 1, 60);
 
-        $use($store);
-        $store->get('text');
-        $store->put('new', 1, 60);
+        for ($i = 0; $i < 500; $i++) {
+            $use($store);
+            $store->put("new-{$i}", 1, 60);
+        }
 
         $this->assertNull($store->get('idle'));
         $this->assertNotNull($store->get('old'));
-        $this->assertNotNull($store->get('text'));
-        $this->assertNotNull($store->get('new'));
+    }
+
+    /** What is stored once, a flag or a token, must not go before the pages that could be made again. */
+    public function test_an_item_stored_once_outlives_the_next_ones(): void
+    {
+        $store = self::store(maxItems: 1000);
+        $fill = static function (string $key) use ($store): void {
+            $store->get($key);
+            $store->put($key, 1, 60);
+        };
+        array_map($fill, array_map(static fn (int $i): string => "first-{$i}", range(1, 3000)));
+        $store->add('flag', 1, 60);
+        $store->put('token', 1, 60);
+        $store->increment('counter');
+        array_map($fill, array_map(static fn (int $i): string => "then-{$i}", range(1, 300)));
+
+        $this->assertSame(['flag' => 1, 'token' => 1, 'counter' => 1], $store->many(['flag', 'token', 'counter']));
     }
 
     public function test_items_expire(): void
@@ -848,6 +864,8 @@ class LocalStoreTest extends AsyncTestCase
 
         for ($i = 0; $i < 20; $i++) {
             for ($n = 0; $n < 200; $n++) {
+                // As remember() does it, which is how most values come in.
+                $store->get("new-{$i}-{$n}");
                 $store->put("new-{$i}-{$n}", 1, 60);
             }
 

@@ -585,7 +585,7 @@ What to expect of it:
 - **One process.** All workers of `async:serve` see the same items at once, and `increment()`, `add()` and locks hold among them. Other containers, Artisan commands and queue workers have a cache of their own each: `artisan cache:clear local` does not empty the server's. Under FrankenPHP each worker has its own.
 - **A reload empties it**, unlike Octane's table: the values were made by the code before the deploy, and an object of a class that has changed may not even build. Each worker does it as it leaves, before the new ones serve. Locks stay.
 - **A value read before a `forget()` is not stored after it.** `remember()` that missed, read the database and was overtaken by a `forget()` in any worker returns its value and leaves the store empty; a `put()` in that position returns `false`. A refresh that follows a hit, as in `flexible()`, and an `add()` are not covered.
-- **Any item may go when the store is full**, a counter too: one that is over if there is any, or else one not used lately. Locks have a table of their own and are never given up.
+- **Any item may go when the store is full**, a counter too: usually one that is over, or else one not used lately; a value stored by `remember()` and never read again goes before a flag, a token or a counter. Locks have a table of their own and are never given up.
 - Tags are not supported, as with Octane's store. Expiry follows the system's clock, so `$this->travel()` does not reach it.
 
 ---

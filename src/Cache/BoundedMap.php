@@ -3,7 +3,7 @@
 namespace Spawn\Laravel\Cache;
 
 /**
- * A map of a limited weight that gives up the least recently used entries to take another.
+ * A map of a limited weight and number of entries that gives up the least recently used entries to take another.
  *
  * Recency is a number per use rather than the order of a PHP array: finding the first element of
  * an array steps over every slot unset before it, so evicting from its head costs more the larger
@@ -47,7 +47,7 @@ final class BoundedMap
 
     private int $next = 0;
 
-    public function __construct(private readonly int $limit)
+    public function __construct(private readonly int $limit, private readonly int $entries = PHP_INT_MAX)
     {
         $this->id = self::$nextId++;
         self::$values[$this->id] = [];
@@ -88,7 +88,7 @@ final class BoundedMap
         // Held until the map is whole again: a destructor may use the map.
         $gone = [$this->remove($key)];
 
-        while ($this->usedAt !== [] && $this->weight + $weight > $this->limit) {
+        while ($this->usedAt !== [] && ($this->weight + $weight > $this->limit || count($this->usedAt) >= $this->entries)) {
             $gone[] = $this->removeOldest();
         }
 

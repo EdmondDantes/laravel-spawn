@@ -88,8 +88,6 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 
     private readonly bool $tracksMisses;
 
-    private readonly int $entryBytes;
-
     private bool $sizeReported = false;
 
     /**
@@ -101,10 +99,8 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
     {
         ['items' => $this->items, 'locks' => $this->locks, 'forgets' => $this->forgets, 'maxBytes' => $this->maxBytes] = $tables;
 
-        $this->read = new BoundedMap(max(1, $workerBytes));
-        // At least so much that a worker keeps no more entries than the table has rows: any more
-        // would be of items that are gone.
-        $this->entryBytes = max(self::ENTRY_BYTES, intdiv($workerBytes, $this->items->getSize()));
+        // No more entries than the table has rows: any more would be of items that are gone.
+        $this->read = new BoundedMap(max(1, $workerBytes), $this->items->getSize());
         $this->missesKey = 'spawn.cache.local.misses.'.(++self::$nextId);
         $this->tracksMisses = function_exists('Async\coroutine_context');
     }
@@ -345,7 +341,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
             $template = ObjectTemplate::ofSerialized($item['value']);
             $own['kept'] = $template === null ? self::STRING : self::TEMPLATE;
             $own['value'] = $template ?? $item['value'];
-            $this->read->put($row, $own, max($this->entryBytes, self::ENTRY_BYTES + strlen($item['value'])));
+            $this->read->put($row, $own, self::ENTRY_BYTES + strlen($item['value']));
 
             return self::built($own);
         }
@@ -357,7 +353,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
             $own['value'] = $value;
         }
 
-        $this->read->put($row, $own, max($this->entryBytes, self::ENTRY_BYTES + ($own['kept'] === self::SEEN_ONCE ? 0 : strlen($item['value']))));
+        $this->read->put($row, $own, self::ENTRY_BYTES + ($own['kept'] === self::SEEN_ONCE ? 0 : strlen($item['value'])));
 
         return $value ?? $this->missed($row);
     }

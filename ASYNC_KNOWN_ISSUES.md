@@ -335,7 +335,8 @@ visibly; where none is named, nothing will notice the change but a reader.
    The other way round, forgets are counted for about 1000 groups of keys, so now and then a value is
    refused because another request forgot another key, and is made once more. A worker that dies
    of a fatal error does not empty the cache; if it is the last to leave before a reload, the new
-   ones find what the old code stored. Not pinned by a test.
+   ones find what the old code stored. A request that calls `exit()` or `dd()` ends its worker, as
+   it does without the cache, and empties the cache for all of them. Not pinned by a test.
 
 ---
 

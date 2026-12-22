@@ -36,8 +36,8 @@ class LocalStoreTest extends AsyncTestCase
     {
         parent::setUp();
 
-        if (! class_exists(\Async\SharedTable::class)) {
-            $this->markTestSkipped('This build of TrueAsync has no Async\\SharedTable.');
+        if (! LocalTables::available()) {
+            $this->markTestSkipped('This build of TrueAsync has no Async\\SharedTable with eviction.');
         }
     }
 
@@ -210,8 +210,6 @@ class LocalStoreTest extends AsyncTestCase
         $store->get('text');
         $store->put('idle', 1, 60);
 
-        // The time of use is kept to within 10 ms.
-        delay(20);
         $use($store);
         $store->get('text');
         $store->put('new', 1, 60);
@@ -912,7 +910,7 @@ class LocalStoreTest extends AsyncTestCase
         (new LocalStore($tables))->put('k', 'v', 60);
 
         $wrong = $this->inWorkers(4, $tables, static function (LocalStore $store, int $worker): int {
-            $write = fn () => $this->writeUnlessForgotten('=k', $this->columns('k', 'v'), $this->forgets('=k'));
+            $write = fn () => $this->writeUnlessForgotten('=k', $this->columns('k', 'v'), 60, $this->forgets('=k'));
             $wrong = 0;
 
             for ($i = 0; $i < 20000; $i++) {
@@ -1033,5 +1031,23 @@ class LocalStoreTest extends AsyncTestCase
 
         $kept = (fn (): int => count((fn (): array => $this->usedAt)->call($this->read)))->call($store);
         $this->assertLessThanOrEqual(10, $kept);
+    }
+
+    /** Items that are over make room before any that is not, however full of them the table is. */
+    public function test_an_item_goes_only_when_none_is_over(): void
+    {
+        $store = self::store(maxItems: 1000);
+        $lasting = array_map(static fn (int $i): string => "lasting-{$i}", range(1, 900));
+        $store->putMany(array_fill_keys($lasting, 1), 60);
+
+        for ($round = 0; $round < 3; $round++) {
+            foreach (range(1, 100) as $i) {
+                $store->put("short-{$round}-{$i}", 1, 1);
+            }
+
+            delay(1050);
+        }
+
+        $this->assertCount(900, array_filter($store->many($lasting)));
     }
 }

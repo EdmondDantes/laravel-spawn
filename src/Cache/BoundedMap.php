@@ -99,12 +99,6 @@ final class BoundedMap
         $this->weight += $weight;
     }
 
-    /** @param  T  $value  for the same entry */
-    public function replace(string $key, mixed $value): void
-    {
-        self::$values[$this->id][$key] = $value;
-    }
-
     /**
      * @return T|null  the value the entry had
      */

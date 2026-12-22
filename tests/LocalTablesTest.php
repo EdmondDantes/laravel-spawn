@@ -13,7 +13,7 @@ class LocalTablesTest extends TestCase
 {
     protected function setUp(): void
     {
-        if (class_exists(\Async\SharedTable::class)) {
+        if (LocalTables::available()) {
             $this->markTestSkipped('This build of TrueAsync has Async\SharedTable.');
         }
     }

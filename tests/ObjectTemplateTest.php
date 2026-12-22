@@ -144,7 +144,7 @@ class ObjectTemplateTest extends TestCase
 {
     private function store(): LocalStore
     {
-        if (! class_exists(\Async\SharedTable::class)) {
+        if (! LocalTables::available()) {
             $this->markTestSkipped('This build of TrueAsync has no Async\\SharedTable.');
         }
 

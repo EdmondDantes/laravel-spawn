@@ -554,7 +554,7 @@ REDIS_HOST=127.0.0.1
 
 ## Cache shared by all workers
 
-The `local` driver keeps values in the memory of the server's process, shared by every worker thread and every request — the place of Octane's Swoole table. The `array` driver is the opposite: its values belong to one request. It needs a TrueAsync with `Async\SharedTable`; on an older one using the store throws an exception that says so. A store is a few lines in `config/cache.php`:
+The `local` driver keeps values in the memory of the server's process, shared by every worker thread and every request — the place of Octane's Swoole table. The `array` driver is the opposite: its values belong to one request. It needs a TrueAsync whose `Async\SharedTable` can evict; on an older one using the store throws an exception that says so. A store is a few lines in `config/cache.php`:
 
 ```php
 'stores' => [
@@ -565,7 +565,7 @@ The `local` driver keeps values in the memory of the server's process, shared by
 ],
 ```
 
-To move from Octane, give the `octane` store `'driver' => 'local'` and take `max_items` from `octane.cache.rows` and `max_value_bytes` from `octane.cache.bytes`; code that calls `Cache::store('octane')` stays as it is. A full table gives up an item used long ago instead of throwing, so the `try`/`catch` around it can go. `Octane::table()` and `Cache::interval()` have no counterpart.
+To move from Octane, give the `octane` store `'driver' => 'local'` and take `max_items` from `octane.cache.rows` and `max_value_bytes` from `octane.cache.bytes`; code that calls `Cache::store('octane')` stays as it is. A full table gives up an item not used lately instead of throwing, so the `try`/`catch` around it can go. `Octane::table()` and `Cache::interval()` have no counterpart.
 
 | Key | Default | |
 |---|---|---|
@@ -576,7 +576,7 @@ To move from Octane, give the `octane` store `'driver' => 'local'` and take `max
 
 The table reserves two to four times `max_items` × `max_value_bytes` of address space, because its rows are a power of two, and takes real memory only as values are written: with the defaults 128 MB are reserved, and 1000 values of 10 KB take 14. What it has taken it keeps until the server stops. Raise one of the two and mind the other: 5000 items of the default size reserve 1 GB. The sizes are those of the server's start; changing them, or adding a store, takes a restart, not a reload.
 
-Octane unserializes a value on each read. Here a worker keeps what it has read as built and asks the table only whether the value is still the same one. Arrays are then handed out as they are, and the objects in a value are cloned, so no request can change what another one reads. Reading a random one of 50 collections of 20 Eloquent models takes 13 µs instead of 145, a single model 0.8 instead of 8, an array of 200 numbers 0.5 instead of 5; a number is 0.1 to 0.3 µs slower (defaults, PHP 8.6 with JIT, 2026-12-22). With 1000 models read evenly it is 2 µs instead of 6, and values far beyond `worker_bytes`, read evenly, cost up to twice what they cost in Octane: raise `worker_bytes` for those. Values as built take 4 to 12 times their serialized size, in each worker: count on 20 to 50 MB for the default of 4, and raise `memory_limit` with it.
+Octane unserializes a value on each read. Here a worker keeps what it has read as built and asks the table only whether the value is still the same one. Arrays are then handed out as they are, and the objects in a value are cloned, so no request can change what another one reads. Reading a random one of 50 collections of 20 Eloquent models takes 13 to 15 µs instead of 95 to 120, a single model 0.8 instead of 5 to 8, an array of 200 numbers 0.4 instead of 5; a number is 0.1 to 0.2 µs slower (defaults, PHP 8.6 with JIT, 2026-12-22). With 1000 models read evenly it is 2 µs instead of 6, and values far beyond `worker_bytes`, read evenly, cost up to twice what they cost in Octane: raise `worker_bytes` for those. Values as built take 4 to 12 times their serialized size, in each worker: count on 20 to 50 MB for the default of 4, and raise `memory_limit` with it.
 
 A value goes through `unserialize()` on each read after all when clones would not be the same: a class with a `__clone()`, `__wakeup()` or `__unserialize()` of its own (an event with `SerializesModels`, for one), PHP references, a `readonly` or hooked property that holds an object, and PHP's own classes other than `stdClass` and the date ones. With `Model::automaticallyEagerLoadRelationships()` on, that is every Eloquent model. An Eloquent trait whose `initialize…()` reads the current request does so once for all readers.
 
@@ -585,7 +585,7 @@ What to expect of it:
 - **One process.** All workers of `async:serve` see the same items at once, and `increment()`, `add()` and locks hold among them. Other containers, Artisan commands and queue workers have a cache of their own each: `artisan cache:clear local` does not empty the server's. Under FrankenPHP each worker has its own.
 - **A reload empties it**, unlike Octane's table: the values were made by the code before the deploy, and an object of a class that has changed may not even build. Each worker does it as it leaves, before the new ones serve. Locks stay.
 - **A value read before a `forget()` is not stored after it.** `remember()` that missed, read the database and was overtaken by a `forget()` in any worker returns its value and leaves the store empty; a `put()` in that position returns `false`. A refresh that follows a hit, as in `flexible()`, and an `add()` are not covered.
-- **Any item may go when the store is full**, a counter too: of a few picked ones, one that is over or else the one used longest ago. Items that are over take a place until then, so leave some room beyond what is alive at once. Locks have a table of their own and are never given up.
+- **Any item may go when the store is full**, a counter too: one that is over if there is any, or else one not used lately. Locks have a table of their own and are never given up.
 - Tags are not supported, as with Octane's store. Expiry follows the system's clock, so `$this->travel()` does not reach it.
 
 ---

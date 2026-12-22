@@ -16,7 +16,7 @@ class LocalCacheE2ETest extends TestCase
             $this->markTestSkipped('The true_async_server extension is not loaded.');
         }
 
-        if (!class_exists(\Async\SharedTable::class)) {
+        if (!\Spawn\Laravel\Cache\LocalTables::available()) {
             $this->markTestSkipped('This build of TrueAsync has no Async\\SharedTable.');
         }
 

@@ -60,6 +60,13 @@ final class LocalTables
         });
     }
 
+    /** The first form of the class had no eviction. */
+    public static function available(): bool
+    {
+        return class_exists(SharedTable::class)
+            && (new \ReflectionMethod(SharedTable::class, 'create'))->getNumberOfParameters() > 0;
+    }
+
     /**
      * The tables of every `local` store in the configuration, by the store's name.
      *
@@ -67,7 +74,7 @@ final class LocalTables
      */
     public function all(Repository $config): array
     {
-        if (! class_exists(SharedTable::class)) {
+        if (! self::available()) {
             return [];
         }
 
@@ -124,8 +131,8 @@ final class LocalTables
      */
     public static function make(int $maxItems = self::MAX_ITEMS, int $maxBytes = self::MAX_BYTES, int $maxLocks = self::MAX_LOCKS): array
     {
-        if (! class_exists(SharedTable::class)) {
-            throw new RuntimeException('The local cache driver needs Async\SharedTable, which this build of TrueAsync does not have. Update TrueAsync, or give the store another driver.');
+        if (! self::available()) {
+            throw new RuntimeException('The local cache driver needs Async\SharedTable with eviction, which this build of TrueAsync does not have. Update TrueAsync, or give the store another driver.');
         }
 
         // What each column is for is said in LocalStore.
@@ -133,13 +140,11 @@ final class LocalTables
         $items->column('kind', SharedTable::TYPE_INT);
         $items->column('number', SharedTable::TYPE_INT);
         $items->column('version', SharedTable::TYPE_INT);
-        $items->column('expires', SharedTable::TYPE_INT);
-        $items->column('used', SharedTable::TYPE_INT);
         $items->column('value', SharedTable::TYPE_STRING, max(1, $maxBytes));
-        $items->create();
+        $items->create(evict: true);
 
+        // Without eviction, as any table of what must not vanish.
         $locks = new SharedTable(max(1, $maxLocks));
-        $locks->column('until', SharedTable::TYPE_INT);
         $locks->column('owner', SharedTable::TYPE_STRING, self::OWNER_BYTES);
         $locks->create();
 

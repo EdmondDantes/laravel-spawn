@@ -451,8 +451,9 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
     }
 
     /**
-     * The table takes a new row for unused until it is looked at once. A value from remember() is, as it
-     * is written in two steps; a flag, a token or a counter would be given up before all of those.
+     * The table takes a new row for unused until it is looked at, and gives up unused ones first. A
+     * value that follows a miss stays so, because it can be made again; a flag, a token or a counter
+     * cannot, and is looked at here.
      */
     private function startUsed(string $row): bool
     {

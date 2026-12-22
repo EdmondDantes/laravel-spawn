@@ -342,8 +342,9 @@ $router->get('/framing/pop-all-late', fn () => response()->stream(function () {
 
 // ── Local cache probes (LocalCacheE2ETest) ──
 
-// This file is loaded once per worker, so the id names the worker that answered.
-$workerId = bin2hex(random_bytes(4));
+// This file is loaded once per worker, so the id names the worker that answered. The letter keeps
+// one of digits alone from becoming a number as an array key.
+$workerId = 'w'.bin2hex(random_bytes(4));
 
 $router->get('/local-cache/{step}', function (Illuminate\Http\Request $request, string $step) use ($workerId) {
     $cache = cache()->store('local');

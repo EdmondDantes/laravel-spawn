@@ -47,9 +47,6 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
     private const STRING = 2;
     private const SEEN_ONCE = 3;
 
-    /** Thirty years, over which an item is as good as kept for ever; the table takes no more than ten times that. */
-    private const LONGEST_SECONDS = 1_000_000_000;
-
     /** What an entry of a worker's own weighs besides its value. */
     private const ENTRY_BYTES = 100;
 
@@ -97,7 +94,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
     public function get($key)
     {
         $row = self::rowKey($key);
-        $version = $this->items->get($row, 'version');
+        $version = LocalTables::booting() ? false : $this->items->get($row, 'version');
 
         if ($version === false) {
             $this->read->remove($row);
@@ -159,7 +156,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 
     public function increment($key, $value = 1)
     {
-        if ($this->storesNothing) {
+        if ($this->storesNothing || LocalTables::booting()) {
             return $value;
         }
 
@@ -334,7 +331,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
      */
     private function columns(string $key, mixed $value): ?array
     {
-        if ($this->storesNothing) {
+        if ($this->storesNothing || LocalTables::booting()) {
             return null;
         }
 
@@ -369,7 +366,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 
     private static function ttl(int $seconds): int
     {
-        return $seconds > 0 && $seconds < self::LONGEST_SECONDS ? $seconds : 0;
+        return max(0, $seconds);
     }
 
     /**

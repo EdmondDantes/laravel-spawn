@@ -310,6 +310,7 @@ class TrueAsyncServer implements ServerInterface
             }
 
             TrueAsyncServer::initializeApp($app);
+            \Spawn\Laravel\Cache\LocalTables::booted();
         });
 
         return $config;

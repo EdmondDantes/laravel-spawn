@@ -558,14 +558,15 @@ The `local` driver keeps values in the memory of the server's process, shared by
 
 ```php
 'stores' => [
-    'local' => [
-        'driver'    => 'local',
-        'max_items' => 1000,
+    'octane' => [ // or any other name
+        'driver'          => 'local',
+        'max_items'       => 1000,  // octane.cache.rows
+        'max_value_bytes' => 65536, // octane.cache.bytes
     ],
 ],
 ```
 
-To move from Octane, give the `octane` store `'driver' => 'local'` and take `max_items` from `octane.cache.rows` and `max_value_bytes` from `octane.cache.bytes`; code that calls `Cache::store('octane')` stays as it is. A full table gives up an item not used lately instead of throwing, so the `try`/`catch` around it can go. `Octane::table()` and `Cache::interval()` have no counterpart.
+To move from Octane, change its store like this; code that calls `Cache::store('octane')` stays as it is. A full table gives up an item not used lately instead of throwing, so the `try`/`catch` around it can go. `Octane::table()` and `Cache::interval()` have no counterpart.
 
 | Key | Default | |
 |---|---|---|
@@ -583,9 +584,9 @@ A value goes through `unserialize()` on each read after all when clones would no
 What to expect of it:
 
 - **One process.** All workers of `async:serve` see the same items at once, and `increment()`, `add()` and locks hold among them. Other containers, Artisan commands and queue workers have a cache of their own each: `artisan cache:clear local` does not empty the server's. Under FrankenPHP each worker has its own.
-- **A reload empties it**, unlike Octane's table: the values were made by the code before the deploy, and an object of a class that has changed may not even build. Each worker does it as it leaves, before the new ones serve. Locks stay.
+- **A reload empties it**, unlike Octane's table: the values were made by the code before the deploy, and an object of a class that has changed may not even build. Each worker does it as it leaves, before the new ones serve. Until a worker has booted, the store finds and keeps nothing for it, so a value made while booting is made by each worker. Locks stay.
 - **A value read before a `forget()` is not stored after it.** `remember()` that missed, read the database and was overtaken by a `forget()` in any worker returns its value and leaves the store empty; a `put()` in that position returns `false`. A refresh that follows a hit, as in `flexible()`, and an `add()` are not covered.
-- **Any item may go when the store is full**, a counter too: usually one that is over, or else one not used lately; a value stored by `remember()` and never read again goes before a flag, a token or a counter. Locks have a table of their own and are never given up.
+- **Any item may go when the store is full**, a counter too: usually one that is over, or else one not used lately. Flags, tokens and counters go too, only somewhat later than pages from `remember()` that nobody read again. Octane's table threw instead, so give what must not vanish a store of its own, large enough for all of it: 10,000 values of up to 200 bytes reserve 10 MB. Locks have a table of their own and are never given up.
 - Tags are not supported, as with Octane's store. Expiry follows the system's clock, so `$this->travel()` does not reach it.
 
 ---

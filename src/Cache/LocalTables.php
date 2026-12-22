@@ -32,6 +32,9 @@ final class LocalTables
     /** @var array<string, Tables>|null  what the server handed to this thread, null outside its workers */
     private static ?array $adopted = null;
 
+    /** Whether this worker still boots, when those before a reload may still serve and store. */
+    private static bool $booting = false;
+
     /** @var array<string, Tables>  by name and size */
     private array $made = [];
 
@@ -43,6 +46,7 @@ final class LocalTables
     public static function adopt(array $tables): void
     {
         self::$adopted = $tables;
+        self::$booting = true;
 
         // What a worker stored was made by its code, so it goes with the worker. The server cancels what
         // is left of a worker before it takes it for gone, and starts to serve with the new ones only
@@ -58,6 +62,17 @@ final class LocalTables
                 }
             }
         });
+    }
+
+    /** Until it is called the stores of a new worker find nothing: what is there may be of the code before. */
+    public static function booted(): void
+    {
+        self::$booting = false;
+    }
+
+    public static function booting(): bool
+    {
+        return self::$booting;
     }
 
     /** The first form of the class had no eviction. */

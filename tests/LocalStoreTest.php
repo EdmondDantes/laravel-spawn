@@ -1070,4 +1070,38 @@ class LocalStoreTest extends AsyncTestCase
 
         $this->assertCount(900, array_filter($store->many($lasting)));
     }
+
+    /** The workers before a reload still serve and store while the new ones boot. */
+    public function test_a_booting_worker_finds_nothing_of_the_code_before(): void
+    {
+        $store = self::store();
+        $store->put('k', 'old', 60);
+        $store->put('n', 5, 60);
+        $booting = new \ReflectionProperty(LocalTables::class, 'booting');
+
+        try {
+            $booting->setValue(null, true);
+            $repository = new CacheRepository($store);
+
+            $this->assertNull($store->get('k'));
+            $this->assertSame('new', $repository->remember('other', 60, fn () => 'new'));
+            $this->assertSame(1, $store->increment('n'));
+            $this->assertTrue($store->lock('job', 60)->get());
+        } finally {
+            LocalTables::booted();
+        }
+
+        $this->assertSame(['k' => 'old', 'other' => null, 'n' => 5], $store->many(['k', 'other', 'n']));
+    }
+
+    public function test_the_longest_times_are_for_ever(): void
+    {
+        $store = self::store();
+
+        $this->assertTrue($store->put('k', 'v', PHP_INT_MAX));
+        $this->assertTrue($store->touch('k', PHP_INT_MAX));
+        $this->assertTrue($store->lock('job', PHP_INT_MAX)->get());
+        $this->assertSame('v', $store->get('k'));
+        $this->assertTrue($store->lock('job')->isLocked());
+    }
 }

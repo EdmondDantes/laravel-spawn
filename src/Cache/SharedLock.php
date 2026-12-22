@@ -67,6 +67,6 @@ final class SharedLock extends Lock
     /** 0 is for ever, for Laravel and the table alike; a time that is already over must not become that. */
     private static function ttl(int|float $seconds): float
     {
-        return $seconds == 0 ? 0.0 : max(1e-6, min((float) $seconds, 1e9));
+        return $seconds == 0 ? 0.0 : max(1e-6, (float) $seconds);
     }
 }

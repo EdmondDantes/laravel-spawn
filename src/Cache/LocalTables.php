@@ -32,9 +32,6 @@ final class LocalTables
     /** @var array<string, Tables>|null  what the server handed to this thread, null outside its workers */
     private static ?array $adopted = null;
 
-    /** When this worker started, by hrtime(). */
-    private static int $adoptedAt = 0;
-
     /** @var array<string, Tables>  by name and size */
     private array $made = [];
 
@@ -46,7 +43,21 @@ final class LocalTables
     public static function adopt(array $tables): void
     {
         self::$adopted = $tables;
-        self::$adoptedAt = hrtime(true);
+
+        // What a worker stored was made by its code, so it goes with the worker. The server cancels what
+        // is left of a worker before it takes it for gone, and starts to serve with the new ones only
+        // when all of those before a reload are.
+        \Async\spawn(static function () use ($tables): void {
+            try {
+                while (true) {
+                    \Async\delay(3_600_000);
+                }
+            } finally {
+                foreach ($tables as $each) {
+                    (new LocalStore($each))->flush();
+                }
+            }
+        });
     }
 
     /**
@@ -86,13 +97,6 @@ final class LocalTables
 
             if ($adopted['items']->getSize() !== $maxItems || $adopted['maxBytes'] !== $maxBytes) {
                 error_log("[async] cache store '{$store}' keeps the size it had when the server started; a new one takes a restart");
-            }
-
-            // Other code may have written the values: this worker started with the server or after a
-            // reload, and serves only when the workers before it are gone. Locks stay.
-            if ($adopted['forgets']->get('emptied', 'n') < self::$adoptedAt) {
-                $adopted['forgets']->set('emptied', ['n' => hrtime(true)]);
-                (new LocalStore($adopted))->flush();
             }
 
             return $adopted;
@@ -139,7 +143,7 @@ final class LocalTables
         $locks->column('owner', SharedTable::TYPE_STRING, self::OWNER_BYTES);
         $locks->create();
 
-        $forgets = new SharedTable(self::GROUPS + 2);
+        $forgets = new SharedTable(self::GROUPS + 1);
         $forgets->column('n', SharedTable::TYPE_INT);
         $forgets->create();
 

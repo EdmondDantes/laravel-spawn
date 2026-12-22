@@ -828,17 +828,15 @@ class LocalStoreTest extends AsyncTestCase
         $this->assertSame(['local'], array_keys($tables));
 
         $server->make('cache')->store('local')->put('k', 'shared', 60);
+        $adopted = new \ReflectionProperty(LocalTables::class, 'adopted');
 
         try {
-            LocalTables::adopt($tables);
-            $worker = $this->appWithStores($config)->make('cache')->store('local');
-            $this->assertNull($worker->get('k'), 'a new worker read what the code before a reload had stored');
-            $worker->put('k', 'shared', 60);
+            // Not adopt(), which also waits for the end of the worker: LocalCacheE2ETest has one.
+            $adopted->setValue(null, $tables);
 
-            $this->assertSame('shared', $server->make('cache')->store('local')->get('k'));
-            $this->assertSame('shared', $this->appWithStores($config)->make('cache')->store('local')->get('k'), 'the cache was emptied twice');
+            $this->assertSame('shared', $this->appWithStores($config)->make('cache')->store('local')->get('k'));
         } finally {
-            (new \ReflectionProperty(LocalTables::class, 'adopted'))->setValue(null, null);
+            $adopted->setValue(null, null);
         }
 
         $this->assertNull($this->appWithStores($config)->make('cache')->store('local')->get('k'), 'two applications share a cache');
@@ -973,5 +971,67 @@ class LocalStoreTest extends AsyncTestCase
         delay(1100);
 
         $this->assertNull($store->get('k'));
+    }
+
+    /** A row can be gone between two looks at it without the table being full. */
+    public function test_nothing_is_given_up_while_there_is_room(): void
+    {
+        $tables = LocalTables::make(1000);
+        $store = new LocalStore($tables);
+        $keys = array_map(static fn (int $i): string => "bystander-{$i}", range(1, 500));
+        $store->putMany(array_fill_keys($keys, 1), 60);
+
+        $this->inWorkers(4, $tables, static function (LocalStore $store): void {
+            for ($i = 0; $i < 20000; $i++) {
+                $store->add('flag', 1, 60) && $store->forget('flag');
+            }
+        });
+
+        $this->assertCount(500, array_filter($store->many($keys)));
+    }
+
+    /** Keys share the counters of forgets, and a request knows of its own ones. */
+    public function test_forgetting_another_key_does_not_refuse_ones_own_value(): void
+    {
+        $store = self::store();
+        $group = (new \ReflectionMethod(LocalStore::class, 'group'))->getClosure();
+
+        for ($i = 0; $group("=other-{$i}") !== $group('=k'); $i++);
+
+        $this->assertTrue($this->inRequest(function () use ($store, $i) {
+            $store->get('k');
+            $store->forget("other-{$i}");
+
+            return $store->put('k', 'v', 60);
+        }));
+
+        $results = $this->runParallel([
+            'flushes' => function () use ($store) {
+                $store->flush();
+                $store->get('k');
+                $store->flush();
+                delay(20);
+
+                return $store->put('k', 'old', 60);
+            },
+            'updates' => function () use ($store) {
+                delay(5);
+                $store->forget('k');
+            },
+        ]);
+        $this->assertFalse($results['flushes'], 'a flush() of its own made a request deaf to others');
+    }
+
+    public function test_a_worker_keeps_no_more_entries_than_there_are_items(): void
+    {
+        $store = self::store(maxItems: 10);
+
+        for ($i = 0; $i < 200; $i++) {
+            $store->put("key-{$i}", 'v', 60);
+            $store->get("key-{$i}");
+        }
+
+        $kept = (fn (): int => count((fn (): array => $this->usedAt)->call($this->read)))->call($store);
+        $this->assertLessThanOrEqual(10, $kept);
     }
 }

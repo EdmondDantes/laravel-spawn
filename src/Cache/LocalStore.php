@@ -88,6 +88,8 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 
     private readonly bool $tracksMisses;
 
+    private readonly int $entryBytes;
+
     private bool $sizeReported = false;
 
     /**
@@ -100,6 +102,9 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
         ['items' => $this->items, 'locks' => $this->locks, 'forgets' => $this->forgets, 'maxBytes' => $this->maxBytes] = $tables;
 
         $this->read = new BoundedMap(max(1, $workerBytes));
+        // At least so much that a worker keeps no more entries than the table has rows: any more
+        // would be of items that are gone.
+        $this->entryBytes = max(self::ENTRY_BYTES, intdiv($workerBytes, $this->items->getSize()));
         $this->missesKey = 'spawn.cache.local.misses.'.(++self::$nextId);
         $this->tracksMisses = function_exists('Async\coroutine_context');
     }
@@ -258,7 +263,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
     public function forget($key)
     {
         $row = self::rowKey($key);
-        $this->forgets->incr(self::group($row), 'n');
+        $this->countForget(self::group($row));
         // What this coroutine stores next was made after its own forget().
         $this->misses(create: true)?->put($row, $this->forgets($row));
         $this->read->remove($row);
@@ -268,10 +273,9 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 
     public function flush()
     {
-        $this->forgets->incr('all', 'n');
+        $this->countForget('all');
         $this->items->clear();
         $this->read->clear();
-        $this->misses()?->clear();
 
         return true;
     }
@@ -341,7 +345,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
             $template = ObjectTemplate::ofSerialized($item['value']);
             $own['kept'] = $template === null ? self::STRING : self::TEMPLATE;
             $own['value'] = $template ?? $item['value'];
-            $this->read->put($row, $own, self::ENTRY_BYTES + strlen($item['value']));
+            $this->read->put($row, $own, max($this->entryBytes, self::ENTRY_BYTES + strlen($item['value'])));
 
             return self::built($own);
         }
@@ -353,7 +357,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
             $own['value'] = $value;
         }
 
-        $this->read->put($row, $own, self::ENTRY_BYTES + ($own['kept'] === self::SEEN_ONCE ? 0 : strlen($item['value'])));
+        $this->read->put($row, $own, max($this->entryBytes, self::ENTRY_BYTES + ($own['kept'] === self::SEEN_ONCE ? 0 : strlen($item['value']))));
 
         return $value ?? $this->missed($row);
     }
@@ -486,7 +490,8 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
                 return false;
             }
 
-            if ($this->items->cmpset($row, $expected, $columns)) {
+            // Of one's own unseen row only that changes: an increment() may have come upon it.
+            if ($this->items->cmpset($row, $expected, $item['version'] === $columns['version'] ? ['kind' => $columns['kind']] : $columns)) {
                 return true;
             }
         }
@@ -524,6 +529,11 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
      */
     private function makeRoom(): void
     {
+        // A row that was there a moment ago may be gone without the table being full.
+        if ($this->items->count() < $this->items->getSize()) {
+            return;
+        }
+
         $oldest = null;
         $row = '';
 
@@ -567,10 +577,20 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
         }
     }
 
-    /** A number that every forget() of the key or of all keys changes. */
+    /** A number that every forget() of the key or of all keys changes, but for those of the calling coroutine. */
     private function forgets(string $row): int
     {
-        return $this->forgets->get(self::group($row), 'n') + $this->forgets->get('all', 'n');
+        $group = self::group($row);
+        $own = $this->misses();
+
+        return $this->forgets->get($group, 'n') + $this->forgets->get('all', 'n') - ($own?->peek($group) ?? 0) - ($own?->peek('all') ?? 0);
+    }
+
+    private function countForget(string $group): void
+    {
+        $this->forgets->incr($group, 'n');
+        $own = $this->misses(create: true);
+        $own?->put($group, ($own->peek($group) ?? 0) + 1);
     }
 
     /** Keys share a counter: one key's forget() may cost another a value just being made, which is made again. */

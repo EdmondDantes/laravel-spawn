@@ -75,9 +75,6 @@ for ($i = 0; $i < 100 && !$up; $i++) {
 }
 $check('the server answers', $up);
 
-// Each new worker empties what was there before it, which must be over when something is written.
-$fromBoth('/local-cache/get');
-
 $get('/local-cache/put?value=one');
 $seen = $fromBoth('/local-cache/get');
 $check('both workers read what one wrote', $both($seen, 'one'), $seen);

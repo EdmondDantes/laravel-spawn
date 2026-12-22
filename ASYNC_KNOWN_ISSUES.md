@@ -331,10 +331,11 @@ visibly; where none is named, nothing will notice the change but a reader.
 19. **What the `local` cache does not guard.** A value read before a `forget()` is refused by
    `put()` when the coroutine missed the key first. A value recomputed after a hit, as
    `Cache::flexible()` does in the background, is stored even when a `forget()` overtook it, and so
-   is one of a coroutine that has missed over 1000 other keys since, or has called `flush()` itself, and
-   one stored with `add()`. The other way round, forgets are
-   counted for about 1000 groups of keys, so now and then a value is refused because of another key's
-   `forget()`, and is made once more. Not pinned by a test.
+   is one of a coroutine that has missed over 1000 other keys since, and one stored with `add()`.
+   The other way round, forgets are counted for about 1000 groups of keys, so now and then a value is
+   refused because another request forgot another key, and is made once more. A worker that dies
+   of a fatal error does not empty the cache; if it is the last to leave before a reload, the new
+   ones find what the old code stored. Not pinned by a test.
 
 ---
 

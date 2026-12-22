@@ -94,7 +94,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
     public function get($key)
     {
         $row = self::rowKey($key);
-        $version = LocalTables::booting() ? false : $this->items->get($row, 'version');
+        $version = LocalTables::closed() ? false : $this->items->get($row, 'version');
 
         if ($version === false) {
             $this->read->remove($row);
@@ -134,8 +134,8 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
         $before = $this->misses()?->remove($row);
 
         if ($columns === null) {
-            // A booting worker leaves alone what the serving ones have.
-            LocalTables::booting() || $this->items->del($row);
+            // A worker that boots or leaves does not touch what the serving ones have.
+            LocalTables::closed() || $this->items->del($row);
 
             return false;
         }
@@ -157,7 +157,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 
     public function increment($key, $value = 1)
     {
-        if ($this->storesNothing || LocalTables::booting()) {
+        if ($this->storesNothing || LocalTables::closed()) {
             return $value;
         }
 
@@ -201,6 +201,10 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
 
     public function touch($key, $seconds)
     {
+        if (LocalTables::closed()) {
+            return false;
+        }
+
         $row = self::rowKey($key);
 
         do {
@@ -332,7 +336,7 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
      */
     private function columns(string $key, mixed $value): ?array
     {
-        if ($this->storesNothing || LocalTables::booting()) {
+        if ($this->storesNothing || LocalTables::closed()) {
             return null;
         }
 
@@ -347,8 +351,8 @@ final class LocalStore implements CanFlushLocks, LockProvider, Store
         $columns['kind'] = self::SERIALIZED;
         $columns['value'] = serialize($value);
 
-        // After serialize(), which is what fills in a lazy object.
-        if (str_contains($columns['value'], 'O:') && self::holdsRefused($value)) {
+        // After serialize(), which is what fills in a lazy object, and may suspend until the worker leaves.
+        if (LocalTables::closed() || (str_contains($columns['value'], 'O:') && self::holdsRefused($value))) {
             return null;
         }
 

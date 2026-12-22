@@ -75,6 +75,8 @@ for ($i = 0; $i < 100 && !$up; $i++) {
 }
 $check('the server answers', $up);
 
+$check('the command that starts the server has a cache of its own', ($get('/local-cache/booted') ?? ['value' => 'no answer'])['value'] === null);
+
 $get('/local-cache/put?value=one');
 $seen = $fromBoth('/local-cache/get');
 $check('both workers read what one wrote', $both($seen, 'one'), $seen);
@@ -96,10 +98,28 @@ for ($i = 0; $i < 20; $i++) {
 }
 $check('the workers count together', $counts === range(1, 20), $counts);
 
-$get('/local-cache/put?value=old');
+// One worker is idle and leaves at once. The other one has a request that stores after that, and both store as they leave.
+$fromBoth('/local-cache/linger');
+$late = stream_socket_client("tcp://127.0.0.1:{$port}");
+fwrite($late, "GET /local-cache/late HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+for ($i = 0; $i < 100 && ($get('/local-cache/get')['value'] ?? null) !== 'old'; $i++) {
+    usleep(5_000);
+}
 proc_terminate($process, SIGHUP);
-$seen = $fromBoth('/local-cache/get', except: $workers);
-$check('a reload empties the cache', $both($seen, null), $seen);
+
+// Every answer of the new workers counts, not the last of each: one old value is one too many.
+$new = $found = [];
+$deadline = microtime(true) + 10;
+do {
+    $answer = $get('/local-cache/get');
+    if ($answer !== null && !in_array($answer['worker'], $workers, true)) {
+        $new[$answer['worker']] = true;
+        $found[] = $answer['value'];
+        $until ??= microtime(true) + 0.2;
+    }
+} while (microtime(true) < $deadline && (count($new) < 2 || microtime(true) < $until));
+$check('a request under way at a reload is answered', str_contains((string) stream_get_contents($late), '200 OK'));
+$check('a reload empties the cache', count($new) === 2 && array_filter($found) === [], [count($new), array_count_values(array_map(json_encode(...), $found))]);
 
 $get('/local-cache/put?value=three');
 $seen = $fromBoth('/local-cache/get', except: $workers);

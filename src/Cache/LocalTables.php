@@ -35,6 +35,9 @@ final class LocalTables
     /** Whether this worker has had no request yet, when those before a reload may still serve and store. */
     private static bool $booting = false;
 
+    /** Whether this worker has emptied the cache as it leaves: what it stored now would stay there. */
+    private static bool $left = false;
+
     /** @var array<string, Tables>  by name and size */
     private array $made = [];
 
@@ -57,6 +60,10 @@ final class LocalTables
                     \Async\delay(3_600_000);
                 }
             } finally {
+                // First, and for good: whatever else runs in this worker is cancelled after this coroutine and
+                // may store as it ends, and so may destructors and shutdown functions, when new workers serve.
+                self::$left = true;
+
                 foreach ($tables as $each) {
                     (new LocalStore($each))->flush();
                 }
@@ -73,9 +80,10 @@ final class LocalTables
         self::$booting = false;
     }
 
-    public static function booting(): bool
+    /** Whether the stores of this worker find and keep nothing now. */
+    public static function closed(): bool
     {
-        return self::$booting;
+        return self::$booting || self::$left;
     }
 
     /** The first form of the class had no eviction. */

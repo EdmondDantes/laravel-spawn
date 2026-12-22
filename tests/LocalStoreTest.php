@@ -30,6 +30,17 @@ function local_store_thread_bootloader(): \Closure
     };
 }
 
+/** Its worker leaves while it is serialized, as it may when that waits for something. */
+class LeavesWhileSerialized
+{
+    public function __serialize(): array
+    {
+        (new \ReflectionProperty(LocalTables::class, 'left'))->setValue(null, true);
+
+        return [];
+    }
+}
+
 class LocalStoreTest extends AsyncTestCase
 {
     protected function setUp(): void
@@ -1104,5 +1115,32 @@ class LocalStoreTest extends AsyncTestCase
         $this->assertTrue($store->lock('job', PHP_INT_MAX)->get());
         $this->assertSame('v', $store->get('k'));
         $this->assertTrue($store->lock('job')->isLocked());
+    }
+
+    /** Coroutines are cancelled after the cache was emptied, and destructors run later still. */
+    public function test_a_worker_that_has_left_stores_nothing(): void
+    {
+        $store = self::store();
+        $store->put('k', 'new', 60);
+        $left = new \ReflectionProperty(LocalTables::class, 'left');
+
+        try {
+            $left->setValue(null, true);
+
+            $this->assertFalse($store->put('k', 'old', 60));
+            $this->assertFalse($store->put('n', 5, 60));
+            $this->assertFalse($store->add('other', 'old', 60));
+            $this->assertFalse($store->touch('k', 1));
+            $this->assertSame(1, $store->increment('n'));
+            $this->assertNull($store->get('k'));
+
+            // It leaves while a class's own __serialize() waits.
+            $left->setValue(null, false);
+            $this->assertFalse($store->put('other', new LeavesWhileSerialized(), 60));
+        } finally {
+            $left->setValue(null, false);
+        }
+
+        $this->assertSame(['k' => 'new', 'other' => null, 'n' => null], $store->many(['k', 'other', 'n']));
     }
 }

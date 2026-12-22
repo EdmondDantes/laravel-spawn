@@ -346,8 +346,33 @@ $router->get('/framing/pop-all-late', fn () => response()->stream(function () {
 // one of digits alone from becoming a number as an array key.
 $workerId = 'w'.bin2hex(random_bytes(4));
 
-$router->get('/local-cache/{step}', function (Illuminate\Http\Request $request, string $step) use ($workerId) {
+// Work of the worker's own, which its requests do not wait for.
+$background = new \Async\Scope();
+
+// The command that starts the server loads this file too, and a worker while it boots.
+\Spawn\Laravel\Cache\LocalTables::available() && cache()->store('local')->put('booted', 'by the command', 600);
+
+$router->get('/local-cache/{step}', function (Illuminate\Http\Request $request, string $step) use ($workerId, $background) {
     $cache = cache()->store('local');
+    $putOld = static fn () => $cache->put('probe', (object) ['is' => 'old'], 60);
+
+    if ($step === 'late') {
+        $putOld(); // Tells the runner that the request is under way.
+        \Async\delay(300);
+        $putOld();
+    }
+
+    // What a worker still stores when it has emptied the cache: a coroutine as it is cancelled, the thread as it ends.
+    if ($step === 'linger') {
+        $background->spawn(static function () use ($putOld): void {
+            try {
+                \Async\delay(3_600_000);
+            } finally {
+                $putOld();
+            }
+        });
+        register_shutdown_function($putOld);
+    }
 
     return response()->json([
         'worker' => $workerId,
@@ -356,6 +381,8 @@ $router->get('/local-cache/{step}', function (Illuminate\Http\Request $request, 
             'put' => $cache->put('probe', (object) ['is' => $request->query('value')], 60),
             'forget' => $cache->forget('probe'),
             'count' => $cache->increment('count'),
+            'booted' => $cache->get('booted'),
+            'late', 'linger' => null,
         },
     ]);
 });

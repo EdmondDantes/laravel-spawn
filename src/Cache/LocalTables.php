@@ -15,7 +15,7 @@ use RuntimeException;
  *
  * @internal
  *
- * @phpstan-type Tables array{items: SharedTable, locks: SharedTable, marks: SharedTable, maxBytes: int}
+ * @phpstan-type Tables array{items: SharedTable, locks: SharedTable, forgets: SharedTable, maxBytes: int}
  */
 final class LocalTables
 {
@@ -23,13 +23,19 @@ final class LocalTables
     private const MAX_BYTES = 65536;
     private const MAX_LOCKS = 1000;
 
+    /** How many groups the keys are counted in when they are forgotten. */
+    public const GROUPS = 1022;
+
     /** The longest owner of a lock, in bytes. */
     public const OWNER_BYTES = 255;
 
     /** @var array<string, Tables>|null  what the server handed to this thread, null outside its workers */
     private static ?array $adopted = null;
 
-    /** @var array<string, Tables> */
+    /** When this worker started, by hrtime(). */
+    private static int $adoptedAt = 0;
+
+    /** @var array<string, Tables>  by name and size */
     private array $made = [];
 
     /**
@@ -40,6 +46,7 @@ final class LocalTables
     public static function adopt(array $tables): void
     {
         self::$adopted = $tables;
+        self::$adoptedAt = hrtime(true);
     }
 
     /**
@@ -56,7 +63,7 @@ final class LocalTables
         $tables = [];
 
         foreach ($config->get('cache.stores', []) as $name => $store) {
-            if (($store['driver'] ?? null) === 'local' && (int) ($store['max_items'] ?? self::MAX_ITEMS) > 0) {
+            if (($store['driver'] ?? null) === 'local') {
                 $tables[$name] = $this->of($name, $store);
             }
         }
@@ -70,8 +77,9 @@ final class LocalTables
      */
     public function of(string $store, array $config): array
     {
-        $maxItems = (int) ($config['max_items'] ?? self::MAX_ITEMS);
-        $maxBytes = (int) ($config['max_bytes'] ?? self::MAX_BYTES);
+        // A store that is switched off has locks all the same.
+        $maxItems = max(1, (int) ($config['max_items'] ?? self::MAX_ITEMS));
+        $maxBytes = (int) ($config['max_value_bytes'] ?? self::MAX_BYTES);
 
         if (isset(self::$adopted[$store])) {
             $adopted = self::$adopted[$store];
@@ -80,19 +88,31 @@ final class LocalTables
                 error_log("[async] cache store '{$store}' keeps the size it had when the server started; a new one takes a restart");
             }
 
+            // Other code may have written the values: this worker started with the server or after a
+            // reload, and serves only when the workers before it are gone. Locks stay.
+            if ($adopted['forgets']->get('emptied', 'n') < self::$adoptedAt) {
+                $adopted['forgets']->set('emptied', ['n' => hrtime(true)]);
+                (new LocalStore($adopted))->flush();
+            }
+
             return $adopted;
         }
 
-        if (isset($this->made[$store])) {
-            return $this->made[$store];
+        // Cache::build() gives every store one name.
+        $key = "{$store}:{$maxItems}:{$maxBytes}";
+
+        if (isset($this->made[$key])) {
+            return $this->made[$key];
         }
+
+        $this->made[$key] = self::make($maxItems, $maxBytes, (int) ($config['max_locks'] ?? self::MAX_LOCKS));
 
         if (self::$adopted !== null) {
             error_log("[async] cache store '{$store}' was not in the configuration when the server started, so each "
                 .'worker has one of its own until a restart');
         }
 
-        return $this->made[$store] = self::make($maxItems, $maxBytes, (int) ($config['max_locks'] ?? self::MAX_LOCKS));
+        return $this->made[$key];
     }
 
     /**
@@ -105,23 +125,24 @@ final class LocalTables
         }
 
         // What each column is for is said in LocalStore.
-        $items = new SharedTable(max(1, $maxItems));
+        $items = new SharedTable($maxItems);
         $items->column('kind', SharedTable::TYPE_INT);
         $items->column('number', SharedTable::TYPE_INT);
         $items->column('version', SharedTable::TYPE_INT);
-        $items->column('forgotten', SharedTable::TYPE_INT);
+        $items->column('expires', SharedTable::TYPE_INT);
         $items->column('used', SharedTable::TYPE_INT);
         $items->column('value', SharedTable::TYPE_STRING, max(1, $maxBytes));
         $items->create();
 
         $locks = new SharedTable(max(1, $maxLocks));
+        $locks->column('until', SharedTable::TYPE_INT);
         $locks->column('owner', SharedTable::TYPE_STRING, self::OWNER_BYTES);
         $locks->create();
 
-        $marks = new SharedTable(1);
-        $marks->column('forgotten', SharedTable::TYPE_INT);
-        $marks->create();
+        $forgets = new SharedTable(self::GROUPS + 2);
+        $forgets->column('n', SharedTable::TYPE_INT);
+        $forgets->create();
 
-        return ['items' => $items, 'locks' => $locks, 'marks' => $marks, 'maxBytes' => $maxBytes];
+        return ['items' => $items, 'locks' => $locks, 'forgets' => $forgets, 'maxBytes' => $maxBytes];
     }
 }

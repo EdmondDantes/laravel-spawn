@@ -272,7 +272,7 @@ class AsyncServiceProvider extends ServiceProvider
             return $this->repository(new \Spawn\Laravel\Cache\LocalStore(
                 $app->make(\Spawn\Laravel\Cache\LocalTables::class)->of($config['store'], $config),
                 (int) ($config['max_items'] ?? 1) < 1,
-                (int) ($config['worker_items'] ?? 200),
+                (int) ($config['worker_bytes'] ?? 4 * 1024 * 1024),
             ), $config);
         });
 

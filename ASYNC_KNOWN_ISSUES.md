@@ -330,9 +330,11 @@ visibly; where none is named, nothing will notice the change but a reader.
    request change it for every later request of the worker.
 19. **What the `local` cache does not guard.** A value read before a `forget()` is refused by
    `put()` when the coroutine missed the key first. A value recomputed after a hit, as
-   `Cache::flexible()` does in the background, is stored even when a `forget()` overtook it. So is
-   one that took more than five minutes to make, and one of a coroutine that has missed over 1000
-   other keys since. None of these is pinned by a test.
+   `Cache::flexible()` does in the background, is stored even when a `forget()` overtook it, and so
+   is one of a coroutine that has missed over 1000 other keys since, or has called `flush()` itself, and
+   one stored with `add()`. The other way round, forgets are
+   counted for about 1000 groups of keys, so now and then a value is refused because of another key's
+   `forget()`, and is made once more. Not pinned by a test.
 
 ---
 

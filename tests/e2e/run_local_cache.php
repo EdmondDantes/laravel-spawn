@@ -3,8 +3,8 @@
 /**
  * Local cache end-to-end runner: `artisan async:serve` with two workers and one `local` cache.
  *
- * Checks that what one worker writes, counts and forgets the other one sees, that the cache
- * outlives a reload, whose new workers share it as well, and that the server stops.
+ * Checks that what one worker writes, counts and forgets the other one sees, that a reload
+ * empties the cache, whose new workers share it as well, and that the server stops.
  *
  * Exits 0 if all checks pass, 1 otherwise. Run directly, or via LocalCacheE2ETest.
  */
@@ -75,6 +75,9 @@ for ($i = 0; $i < 100 && !$up; $i++) {
 }
 $check('the server answers', $up);
 
+// Each new worker empties what was there before it, which must be over when something is written.
+$fromBoth('/local-cache/get');
+
 $get('/local-cache/put?value=one');
 $seen = $fromBoth('/local-cache/get');
 $check('both workers read what one wrote', $both($seen, 'one'), $seen);
@@ -96,10 +99,10 @@ for ($i = 0; $i < 20; $i++) {
 }
 $check('the workers count together', $counts === range(1, 20), $counts);
 
-$get('/local-cache/put?value=kept');
+$get('/local-cache/put?value=old');
 proc_terminate($process, SIGHUP);
 $seen = $fromBoth('/local-cache/get', except: $workers);
-$check('the cache outlives a reload', $both($seen, 'kept'), $seen);
+$check('a reload empties the cache', $both($seen, null), $seen);
 
 $get('/local-cache/put?value=three');
 $seen = $fromBoth('/local-cache/get', except: $workers);

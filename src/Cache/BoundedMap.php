@@ -3,7 +3,7 @@
 namespace Spawn\Laravel\Cache;
 
 /**
- * A map of at most `$limit` entries that gives up the least recently used one to take another.
+ * A map of a limited weight that gives up the least recently used entries to take another.
  *
  * Recency is a number per use rather than the order of a PHP array: finding the first element of
  * an array steps over every slot unset before it, so evicting from its head costs more the larger
@@ -36,6 +36,11 @@ final class BoundedMap
 
     /** @var array<int, array-key>  the same, by number; one that was used again leaves a gap */
     private array $keys = [];
+
+    /** @var array<array-key, int> */
+    private array $weights = [];
+
+    private int $weight = 0;
 
     /** No key has a number below this one. */
     private int $oldest = 0;
@@ -77,26 +82,27 @@ final class BoundedMap
 
     /**
      * @param  T  $value
-     * @return T|null  the value of the entry given up for this one
      */
-    public function put(string $key, mixed $value): mixed
+    public function put(string $key, mixed $value, int $weight = 1): void
     {
-        if (isset($this->usedAt[$key])) {
-            // Kept until the map is whole again: a destructor may use the map.
-            $replaced = self::$values[$this->id][$key];
-            self::$values[$this->id][$key] = $value;
-            $this->markUsed($key);
+        // Held until the map is whole again: a destructor may use the map.
+        $gone = [$this->remove($key)];
 
-            return null;
+        while ($this->usedAt !== [] && $this->weight + $weight > $this->limit) {
+            $gone[] = $this->removeOldest();
         }
-
-        $evicted = count($this->usedAt) >= $this->limit ? $this->removeOldest() : null;
 
         self::$values[$this->id][$key] = $value;
         $this->keys[$this->next] = $key;
         $this->usedAt[$key] = $this->next++;
+        $this->weights[$key] = $weight;
+        $this->weight += $weight;
+    }
 
-        return $evicted;
+    /** @param  T  $value  for the same entry */
+    public function replace(string $key, mixed $value): void
+    {
+        self::$values[$this->id][$key] = $value;
     }
 
     /**
@@ -107,7 +113,8 @@ final class BoundedMap
         $value = self::$values[$this->id][$key] ?? null;
 
         if ($value !== null) {
-            unset($this->keys[$this->usedAt[$key]], $this->usedAt[$key], self::$values[$this->id][$key]);
+            $this->weight -= $this->weights[$key];
+            unset($this->keys[$this->usedAt[$key]], $this->usedAt[$key], $this->weights[$key], self::$values[$this->id][$key]);
         }
 
         return $value;
@@ -116,7 +123,8 @@ final class BoundedMap
     public function clear(): void
     {
         $removed = self::$values[$this->id];
-        self::$values[$this->id] = $this->usedAt = $this->keys = [];
+        self::$values[$this->id] = $this->usedAt = $this->keys = $this->weights = [];
+        $this->weight = 0;
         $this->oldest = $this->next;
     }
 

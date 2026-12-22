@@ -34,5 +34,5 @@ jobs:
               composer require --no-update --no-interaction "laravel/framework:^13.0"
               composer update --with-all-dependencies --no-interaction --no-progress --prefer-dist --ignore-platform-req=php+
               composer show laravel/framework | head -3
-              vendor/bin/phpunit --colors=never --filter EloquentOverridesTest
+              vendor/bin/phpunit --colors=never --filter "EloquentOverridesTest|ObjectTemplateTest"
             '

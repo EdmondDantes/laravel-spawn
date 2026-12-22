@@ -41,9 +41,9 @@ class LocalStoreTest extends AsyncTestCase
         }
     }
 
-    private static function store(int $maxItems = 100, int $maxBytes = 65536, int $maxLocks = 100, int $workerItems = 200): LocalStore
+    private static function store(int $maxItems = 100, int $maxBytes = 65536, int $maxLocks = 100, int $workerBytes = 4_194_304): LocalStore
     {
-        return new LocalStore(LocalTables::make($maxItems, $maxBytes, $maxLocks), workerItems: $workerItems);
+        return new LocalStore(LocalTables::make($maxItems, $maxBytes, $maxLocks), workerBytes: $workerBytes);
     }
 
     /**
@@ -278,7 +278,7 @@ class LocalStoreTest extends AsyncTestCase
             $this->assertFalse($store->put('k', str_repeat('x', 200), 60));
             $this->assertNull($store->get('k'), 'the value that was to be replaced is still served');
             $this->assertFalse($store->put('k', str_repeat('x', 200), 60));
-            $this->assertSame(1, substr_count(file_get_contents($log), 'max_bytes'));
+            $this->assertSame(1, substr_count(file_get_contents($log), 'max_value_bytes'));
         } finally {
             ini_set('error_log', $previous);
             unlink($log);
@@ -805,7 +805,7 @@ class LocalStoreTest extends AsyncTestCase
 
     public function test_a_worker_keeps_few_items_and_reads_the_rest(): void
     {
-        $store = self::store(workerItems: 1);
+        $store = self::store(workerBytes: 1);
 
         foreach (['a', 'b', 'c'] as $key) {
             $store->put($key, (object) ['is' => $key], 60);
@@ -831,9 +831,12 @@ class LocalStoreTest extends AsyncTestCase
 
         try {
             LocalTables::adopt($tables);
-            $worker = $this->appWithStores($config);
+            $worker = $this->appWithStores($config)->make('cache')->store('local');
+            $this->assertNull($worker->get('k'), 'a new worker read what the code before a reload had stored');
+            $worker->put('k', 'shared', 60);
 
-            $this->assertSame('shared', $worker->make('cache')->store('local')->get('k'));
+            $this->assertSame('shared', $server->make('cache')->store('local')->get('k'));
+            $this->assertSame('shared', $this->appWithStores($config)->make('cache')->store('local')->get('k'), 'the cache was emptied twice');
         } finally {
             (new \ReflectionProperty(LocalTables::class, 'adopted'))->setValue(null, null);
         }
@@ -855,5 +858,120 @@ class LocalStoreTest extends AsyncTestCase
             delay(11);
             $this->assertSame('v', $store->get('used'), "given up after {$i} rounds");
         }
+    }
+
+    /** forget() of keys the store does not hold is common, and must cost neither items nor the values being made. */
+    public function test_forgetting_absent_keys_costs_a_full_store_nothing(): void
+    {
+        $store = self::store(maxItems: 100);
+
+        foreach (range(1, 100) as $i) {
+            $store->put("item-{$i}", $i, 60);
+        }
+
+        $results = $this->runParallel([
+            'fills' => function () use ($store) {
+                $store->get('k');
+                delay(20);
+
+                return $store->put('k', 'made', 60);
+            },
+            'forgets' => function () use ($store) {
+                delay(5);
+
+                foreach (range(1, 20) as $i) {
+                    $store->forget("absent-{$i}");
+                }
+            },
+        ]);
+
+        $this->assertTrue($results['fills']);
+        $this->assertCount(100, array_filter($store->many([...array_map(static fn (int $i): string => "item-{$i}", range(1, 100)), 'k'])));
+    }
+
+    /** Items are counted by the table; what a worker keeps of them is limited by size. */
+    public function test_a_worker_keeps_no_more_than_its_share_of_large_values(): void
+    {
+        $map = new BoundedMap(100);
+        $map->put('small', 1, 10);
+        $map->put('large', 2, 60);
+        $map->markUsed('small');
+        $map->put('new', 3, 50);
+
+        $this->assertSame([1, null, 3], [$map->peek('small'), $map->peek('large'), $map->peek('new')]);
+
+        $map->put('new', 4, 90);
+        $this->assertSame([1, 4], [$map->peek('small'), $map->peek('new')]);
+
+        $map->put('too large', 5, 1000);
+        $this->assertSame([null, null], [$map->peek('small'), $map->peek('new')]);
+    }
+
+    /** Of the many requests that missed a key, those that store it later write over the first one's value. */
+    public function test_a_value_in_the_store_is_never_hidden_by_the_next_one(): void
+    {
+        $tables = LocalTables::make(10);
+        (new LocalStore($tables))->put('k', 'v', 60);
+
+        $wrong = $this->inWorkers(4, $tables, static function (LocalStore $store, int $worker): int {
+            $write = fn () => $this->writeUnlessForgotten('=k', $this->columns('k', 'v'), $this->forgets('=k'));
+            $wrong = 0;
+
+            for ($i = 0; $i < 20000; $i++) {
+                $wrong += match (true) {
+                    $worker < 3 => $write->call($store) ? 0 : 1,
+                    $worker === 3 => $store->get('k') === null ? 1 : 0,
+                    default => (int) $store->add('k', 'added', 60),
+                };
+            }
+
+            return $wrong;
+        });
+
+        $this->assertSame([0, 0, 0, 0], $wrong);
+    }
+
+    /** The cache may be off; what the locks protect is there all the same. */
+    public function test_locks_are_shared_when_the_cache_is_off(): void
+    {
+        $app = $this->appWithStores(['local' => ['driver' => 'local', 'max_items' => 0]], worker: false);
+        $tables = $app->make(LocalTables::class)->all($app->make('config'));
+
+        [$other] = $this->inWorkers(1, $tables['local'], static fn (LocalStore $store): bool => $store->lock('job', 60)->get());
+
+        $this->assertTrue($other);
+        $this->assertFalse($app->make('cache')->store('local')->lock('job', 60)->get());
+    }
+
+    public function test_a_lock_whose_time_is_over_is_neither_prolonged_nor_in_the_way(): void
+    {
+        $store = self::store(maxLocks: 1);
+        $late = $store->lock('job', 0.05);
+        $this->assertTrue($late->get());
+        delay(80);
+
+        $this->assertFalse($late->refresh(60), 'a lock that somebody else may have had meanwhile was prolonged');
+        $this->assertFalse($late->isLocked());
+
+        $other = $store->lock('another job', 60);
+        $this->assertTrue($other->get(), 'a lock that is over kept the only row');
+        $this->assertFalse($late->get());
+        $this->assertFalse($late->release());
+        $this->assertTrue($other->isLocked());
+    }
+
+    /** One of the reasons an item can stop being served although it is still in its place. */
+    public function test_a_touched_item_has_its_new_time_in_every_worker(): void
+    {
+        $tables = LocalTables::make(10);
+        [$store, $other] = [new LocalStore($tables), new LocalStore($tables)];
+        $store->put('k', ['v'], 60);
+        $store->get('k');
+
+        $other->touch('k', 1);
+        $this->assertSame(['v'], $store->get('k'));
+        delay(1100);
+
+        $this->assertNull($store->get('k'));
     }
 }
